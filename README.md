@@ -261,6 +261,10 @@ for (const c of MODE_RESOLUTION_CASES) expect(resolveStageMode(c)).toBe(c.expect
 `StageHandle { dispatch(); snapshot(); destroy(); }` are the lazy lifecycle seam;
 `Stage` from `createStage()` satisfies `StageHandle` structurally.
 
+## Lip sync
+
+`src/lipsync.ts` is the shared, **host-agnostic** lip-sync producer: `classifyViseme(rms, bands)` maps coarse analyzer bands (`low`, `midMid`, `midHigh`, `high`) onto a canonical viseme, and `createVisemeClassifier()` wraps it in the 2-frame hysteresis both hosts use — a one-frame blip never moves the mouth, and `changed` marks the real transitions a host should dispatch. Every threshold lives in the frozen `VISEME_CLASSIFIER_TUNING`, so calibration is data, not a fork: hosts only supply `rms` plus band magnitudes from their own audio stack (desktop `AnalyserNode`, app native RMS), scale the level with a `rmsAmplitude`-style gain, smooth it through `envelopeStep()`, and never re-implement the classifier per host.
+
 ## Contract checks
 
 Engine payload tags are **snake_case and mirrored exactly** — `expression_key`,

@@ -101,6 +101,22 @@ export {
   type Vrm1VisemePreset,
 } from "./viseme.js";
 
+/**
+ * The shared lip-sync producer (phase 5-3): both hosts feed the same
+ * RMS/band classifier instead of forking it. Inputs come from the host's audio
+ * stack; the output is a canonical viseme.
+ */
+export {
+  SILENCE_VISEME,
+  VISEME_CLASSIFIER_TUNING,
+  classifyViseme,
+  createVisemeClassifier,
+  type VisemeBands,
+  type VisemeClassification,
+  type VisemeClassifier,
+  type VisemeClassifierTuning,
+} from "./lipsync.js";
+
 export {
   DuplicateAdapterError,
   STAGE_VARIANTS,
