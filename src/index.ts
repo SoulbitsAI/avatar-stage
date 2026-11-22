@@ -165,3 +165,43 @@ export {
   type StageFetchLike,
   type StageFetchResponse,
 } from "./stage.js";
+
+/**
+ * The mode contract (phase 3-1): view-mode resolution, the lazy lifecycle seam
+ * and the reserved capability flags. Normative prose: `docs/mode-contract.md`;
+ * shared conformance tables: `@soulbitsai/avatar-stage/testdata`.
+ */
+export {
+  CAPABILITY_FLAGS,
+  CAPABILITY_FLAG_IDS,
+  DEFAULT_STAGE_MODE,
+  MODE_SWITCHER_CONTEXTS,
+  STAGE_MODES,
+  STAGE_MODE_ENTRIES,
+  STAGE_TRANSITION_ACTIONS,
+  capabilityFlagsForMode,
+  getCapabilityFlag,
+  isCapabilityFlag,
+  isStageMode,
+  requiresStageInstance,
+  resolveModeSwitcher,
+  resolveStageMode,
+  resolveStageModeDetailed,
+  stageTransitionAction,
+  type AvatarUserPreferences,
+  type CapabilityFlag,
+  type CapabilityFlagDefinition,
+  type CapabilityFlagPhase,
+  type ModeSwitcherContext,
+  type ModeSwitcherInputs,
+  type ModeSwitcherState,
+  type StageHandle,
+  type StageHost,
+  type StageMode,
+  type StageModeEntry,
+  type StageModeInputs,
+  type StageModeResolution,
+  type StageModeResolutionReason,
+  type StageTransitionAction,
+  type StoredStageModePreference,
+} from "./modes.js";

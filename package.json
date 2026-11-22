@@ -26,6 +26,16 @@
       }
     },
     "./package.json": "./package.json",
+    "./testdata": {
+      "import": {
+        "types": "./dist/testdata.d.ts",
+        "default": "./dist/testdata.js"
+      },
+      "require": {
+        "types": "./dist/testdata.d.cts",
+        "default": "./dist/testdata.cjs"
+      }
+    },
     "./adapters/sheet": {
       "import": {
         "types": "./dist/adapters/sheet/index.d.ts",

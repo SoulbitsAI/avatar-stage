@@ -2,7 +2,8 @@
 
 Framework-free core of the Soulbits avatar stage: the engine **event model**, a
 pure **event reducer**, an **adapter registry** with a lifecycle contract, the
-canonical **viseme model**, and the **RN ↔ WebView bridge protocol**.
+canonical **viseme model**, the **RN ↔ WebView bridge protocol**, and the shared
+**mode contract** (view modes, lazy stage lifecycle, reserved ⚑ capability flags).
 
 One bundle, two hosts:
 
@@ -208,6 +209,58 @@ Also typed (outbound, for the register handshake): `AVATAR_V1_REGISTER_EXPRESSIO
 `AVATAR_V1_REGISTER_STANCES`. Stage-local events: `stage/snapshot`,
 `host/viseme`, `host/playback`.
 
+## Mode contract
+
+Both hosts implement the same **normative** mode contract:
+[`docs/mode-contract.md`](./docs/mode-contract.md). Short version:
+
+- three modes — `chat-only` · `side-by-side` · `fullscreen`;
+- **no appearances or `avatarsOff` ⇒ `chat-only`, always**; otherwise the
+  per-entity stored preference applies; **never auto-enter** a stage mode;
+- `chat-only` is a **zero-rendering** baseline: no stage instance, WebGL context,
+  WASM module, decoder or media element exists;
+- entering a stage mode creates the stage, leaving destroys it, and re-entry
+  restores from `GET /api/avatar/entities/:id/state` (no warm state);
+- reserved controls are ⚑ capability flags (`camera` → Phase 10,
+  `realtime-chat-in-fullscreen` → later), rendered disabled with a tooltip.
+
+```ts
+import {
+  CAPABILITY_FLAGS, capabilityFlagsForMode, resolveModeSwitcher,
+  resolveStageMode, stageTransitionAction,
+} from "@soulbitsai/avatar-stage";
+
+resolveStageMode({ appearanceCount: 2, avatarsOff: false, storedPreference: "side-by-side" });
+// => "side-by-side"
+resolveStageMode({ appearanceCount: 2, avatarsOff: false });
+// => "chat-only"   (never auto-enter)
+resolveStageMode({ appearanceCount: 2, avatarsOff: true, storedPreference: "fullscreen" });
+// => "chat-only"   (the global opt-out wins; the stored value survives)
+stageTransitionAction("chat-only", "fullscreen"); // => "create"
+stageTransitionAction("fullscreen", "side-by-side"); // => "none" (same instance)
+resolveModeSwitcher({ appearanceCount: 0, avatarsOff: false });
+// => { visible: true, enabled: false, reason: "no-appearances" }
+capabilityFlagsForMode("fullscreen").map((f) => f.id); // => ["camera", "realtime-chat-in-fullscreen"]
+CAPABILITY_FLAGS.map((f) => f.phase); // => ["10", "later"]
+```
+
+Hosts assert against the shared tables rather than re-typing them (dependency-free,
+side-effect-free):
+
+```ts
+import { resolveStageMode } from "@soulbitsai/avatar-stage";
+import {
+  MODE_RESOLUTION_CASES, STAGE_TRANSITION_CASES, MODE_SWITCHER_CASES,
+  CAPABILITY_FLAG_SNAPSHOT,
+} from "@soulbitsai/avatar-stage/testdata";
+
+for (const c of MODE_RESOLUTION_CASES) expect(resolveStageMode(c)).toBe(c.expected);
+```
+
+`StageHost { mount(): Promise<StageHandle> }` and
+`StageHandle { dispatch(); snapshot(); destroy(); }` are the lazy lifecycle seam;
+`Stage` from `createStage()` satisfies `StageHandle` structurally.
+
 ## Contract checks
 
 Engine payload tags are **snake_case and mirrored exactly** — `expression_key`,
@@ -237,7 +290,7 @@ one commit (see `test/fixtures/README.md`).
 npm install
 npm run typecheck   # tsc --noEmit, strict
 npm test            # vitest (pure logic, no DOM required)
-npm run build       # tsup -> dist/index.js (ESM) + dist/index.cjs + .d.ts/.d.cts
+npm run build       # tsup -> dist/{index,testdata,adapters/sheet/index}.{js,cjs} + .d.ts/.d.cts
 ```
 
 CI (`.github/workflows/ci.yml`) runs typecheck, tests and the build on Node 20
