@@ -47,3 +47,8 @@ jobs:
           test -f dist/index.d.ts
           test -f dist/index.d.cts
           test -f dist/index.js.map
+          test -f dist/adapters/sheet/index.js
+          test -f dist/adapters/sheet/index.cjs
+          test -f dist/adapters/sheet/index.d.ts
+          test -f dist/adapters/sheet/index.d.cts
+          test -f dist/adapters/sheet/index.js.map

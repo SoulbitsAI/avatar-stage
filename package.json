@@ -4,7 +4,10 @@
   "description": "Framework-free avatar stage core: engine event reducer, adapter registry, viseme model and the RN <-> WebView bridge protocol.",
   "license": "Apache-2.0",
   "type": "module",
-  "sideEffects": false,
+  "sideEffects": [
+    "./dist/adapters/sheet/index.js",
+    "./dist/adapters/sheet/index.cjs"
+  ],
   "engines": {
     "node": ">=18"
   },
@@ -22,7 +25,17 @@
         "default": "./dist/index.cjs"
       }
     },
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./adapters/sheet": {
+      "import": {
+        "types": "./dist/adapters/sheet/index.d.ts",
+        "default": "./dist/adapters/sheet/index.js"
+      },
+      "require": {
+        "types": "./dist/adapters/sheet/index.d.cts",
+        "default": "./dist/adapters/sheet/index.cjs"
+      }
+    }
   },
   "files": [
     "dist",
@@ -44,6 +57,7 @@
     "prepublishOnly": "npm run build && npm test"
   },
   "devDependencies": {
+    "jsdom": "^26.1.0",
     "tsup": "^8.5.0",
     "typescript": "^5.9.3",
     "vitest": "^3.2.4"
