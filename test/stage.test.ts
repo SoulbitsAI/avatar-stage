@@ -84,7 +84,7 @@ function manifest(variant = "fake"): AppearanceManifest {
     variant,
     library_item_id: "item-1",
     label: "Test",
-    assets: { poster: "poster.webp" },
+    assets: [{ id: "poster-1", kind: "poster", url: "poster.webp" }],
     "x-vendor-field": { anything: true },
   };
 }

@@ -127,6 +127,39 @@ TRANSITION_BUDGETS.reducedMotion; // 0
 resolveTransitionMs("phone", { reducedMotion: true }); // 0
 ```
 
+#### Manifest assets + plugin-namespaced keys (host-facing cleanups)
+
+`AppearanceManifest.assets` is the engine's **resolved asset array**
+(`AppearanceAsset[]`, mirroring `management/routes_avatar.go`'s
+`avatarManifestAssetDTO`): `url` is the id-addressed asset route, plus `id`,
+`kind`, `mime`, `poster_url`, `content_sha256`, `flags`, `usable` and forward
+compatibility for unknown fields. Hosts no longer need to cast it.
+
+Expression/stance keys registered by plugins arrive from the engine namespaced
+(`plugin:<pluginID>:<key>`, e.g. `plugin:soulbits.desktop.ui:wink`) while
+appearance manifests are authored against the bare key. `matchAvailableKey()`
+(exported from the package root) is the shared, exact-then-namespace match the
+sheet and Rive adapters use before their `neutral` fallback:
+
+```ts
+import { matchAvailableKey, parsePluginKey, pluginNamespacedKey } from "@soulbitsai/avatar-stage";
+
+matchAvailableKey("plugin:soulbits.desktop.ui:wink", ["neutral", "wink"]);
+// -> { key: "wink", reason: "namespace" }
+```
+
+#### Rive adapter — `@soulbitsai/avatar-stage/adapters/rive`
+
+A separate entry point that registers the `rive` variant. `@rive-app/canvas-advanced`
+is an **optional peer dependency**, loaded lazily inside `mount()`; the entry is
+tree-shakeable and hosts that never render Rive never load the runtime. The
+state machine owns transition timing (`getDiagnostics().budget ===
+"state-machine"`), and viseme inputs are written after expression/stance inputs
+every frame. Host plumbing (peer install, WASM serving for desktop and the app
+WebView, CSP) is documented in
+[`src/adapters/rive/HOSTING.md`](src/adapters/rive/HOSTING.md).
+
+
 ### 3. Visemes — `src/viseme.ts`
 
 Canonical set (VRM-ecosystem naming):

@@ -187,6 +187,20 @@ describe("sheet adapter lifecycle", () => {
     expect(log.mock.calls.length).toBe(before);
   });
 
+  it("resolves a plugin-namespaced expression key instead of degrading to neutral", () => {
+    const { adapter, surfaces } = mountedWith("neutral");
+    surfaces.liveVideo()?.fireFirstFrame();
+
+    adapter.transition(stateWith("plugin:soulbits.desktop.ui:joy"), {
+      crossfadeMs: 0,
+      reason: "expression",
+    });
+
+    const diagnostics = adapter.getDiagnostics();
+    expect(diagnostics.targetKey).toBe("joy");
+    expect(diagnostics.fallback).toBe(false);
+  });
+
   it("treats stance keys as a documented no-op with a debug log", () => {
     const { adapter, surfaces, log } = mountedWith("neutral");
     surfaces.liveVideo()?.fireFirstFrame();

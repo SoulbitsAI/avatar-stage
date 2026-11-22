@@ -1,0 +1,300 @@
+/**
+ * Test doubles for the Rive adapter.
+ *
+ * No real `.riv` exists in CI (the manual rig validation belongs to phase 6-2):
+ * these fakes implement the same structural surface the adapter reads from
+ * `@rive-app/canvas-advanced` and record every input write, trigger fire, draw
+ * and teardown so tests can assert the exact frame order and diffing behaviour.
+ */
+
+import type {
+  RiveAabb,
+  RiveArtboardLike,
+  RiveFileLike,
+  RiveInputLike,
+  RiveRendererLike,
+  RiveRuntimeLike,
+  RiveStateMachineInstanceLike,
+} from "../../../src/adapters/rive/runtime.js";
+
+/** The numeric constants the runtime exposes on `SMIInput`. */
+export const FAKE_INPUT_TYPES = { bool: 0, number: 1, trigger: 2 } as const;
+
+/** One write/fire in the runtime's shared, ordered event timeline. */
+export interface FakeInputEvent {
+  input: string;
+  action: "set" | "fire";
+  value?: boolean | number | undefined;
+}
+
+/** One fake state-machine input. */
+export interface FakeInputSpec {
+  name: string;
+  type: "bool" | "number" | "trigger";
+  /** Initial value for bool/number inputs (triggers start at `undefined`). */
+  value?: boolean | number;
+}
+
+/** The recording input: every `value` write and `fire()` is kept in order. */
+export class FakeInput implements RiveInputLike {
+  readonly name: string;
+  readonly type: number;
+  /** Every value that was written (in order). */
+  readonly writes: Array<boolean | number | undefined> = [];
+  /** How many times `fire()` was called. */
+  fires = 0;
+  private current: boolean | number | undefined;
+  private readonly timeline: FakeInputEvent[];
+
+  constructor(spec: FakeInputSpec, timeline: FakeInputEvent[] = []) {
+    this.name = spec.name;
+    this.type = FAKE_INPUT_TYPES[spec.type];
+    this.current = spec.value;
+    this.timeline = timeline;
+  }
+
+  get value(): boolean | number | undefined {
+    return this.current;
+  }
+
+  set value(next: boolean | number | undefined) {
+    this.current = next;
+    this.writes.push(next);
+    this.timeline.push({ input: this.name, action: "set", value: next });
+  }
+
+  fire(): void {
+    this.fires += 1;
+    this.timeline.push({ input: this.name, action: "fire" });
+  }
+
+  asBool(): RiveInputLike {
+    return this;
+  }
+
+  asNumber(): RiveInputLike {
+    return this;
+  }
+
+  asTrigger(): RiveInputLike {
+    return this;
+  }
+}
+
+/** One fake state-machine instance. */
+export class FakeStateMachineInstance implements RiveStateMachineInstanceLike {
+  readonly name: string;
+  readonly inputs: FakeInput[] = [];
+  readonly advances: number[] = [];
+  deleted = false;
+
+  constructor(
+    spec: FakeRuntimeSpec,
+    stateMachine: unknown,
+    _artboard: RiveArtboardLike,
+    timeline: FakeInputEvent[] = [],
+  ) {
+    this.name = (stateMachine as { name?: string } | null)?.name ?? "state-machine";
+    for (const input of spec.inputs ?? []) this.inputs.push(new FakeInput(input, timeline));
+  }
+
+  inputCount(): number {
+    return this.inputs.length;
+  }
+
+  input(index: number): FakeInput {
+    const input = this.inputs[index];
+    if (!input) throw new Error(`no input at index ${index}`);
+    return input;
+  }
+
+  advance(sec: number): boolean {
+    this.advances.push(sec);
+    return true;
+  }
+
+  delete(): void {
+    this.deleted = true;
+  }
+
+  /** Convenience for assertions. */
+  byName(name: string): FakeInput | null {
+    return this.inputs.find((input) => input.name === name) ?? null;
+  }
+}
+
+/** One fake artboard. */
+export class FakeArtboard implements RiveArtboardLike {
+  readonly name: string;
+  readonly stateMachines: string[];
+  readonly bounds: RiveAabb = { minX: 0, minY: 0, maxX: 500, maxY: 500 };
+  readonly advances: number[] = [];
+  deleted = false;
+
+  constructor(name: string, stateMachines: string[] = []) {
+    this.name = name;
+    this.stateMachines = stateMachines;
+  }
+
+  stateMachineCount(): number {
+    return this.stateMachines.length;
+  }
+
+  stateMachineByName(name: string): unknown {
+    return this.stateMachines.includes(name) ? { name } : null;
+  }
+
+  stateMachineByIndex(index: number): unknown {
+    const name = this.stateMachines[index];
+    return name === undefined ? null : { name };
+  }
+
+  advance(sec: number): boolean {
+    this.advances.push(sec);
+    return true;
+  }
+
+  draw(renderer: unknown): void {
+    const target = renderer as { draws?: number };
+    target.draws = (target.draws ?? 0) + 1;
+  }
+
+  delete(): void {
+    this.deleted = true;
+  }
+}
+
+/** One fake loaded file. */
+export class FakeFile implements RiveFileLike {
+  readonly artboards: FakeArtboard[];
+  unrefed = false;
+
+  constructor(artboards: Array<{ name: string; stateMachines?: string[] }>) {
+    this.artboards = artboards.map(
+      (artboard) => new FakeArtboard(artboard.name, artboard.stateMachines ?? []),
+    );
+  }
+
+  artboardCount(): number {
+    return this.artboards.length;
+  }
+
+  artboardByIndex(index: number): FakeArtboard {
+    const artboard = this.artboards[index];
+    if (!artboard) throw new Error(`no artboard at index ${index}`);
+    return artboard;
+  }
+
+  artboardByName(name: string): FakeArtboard | null {
+    return this.artboards.find((artboard) => artboard.name === name) ?? null;
+  }
+
+  unref(): void {
+    this.unrefed = true;
+  }
+}
+
+/** One fake renderer. */
+export class FakeRenderer implements RiveRendererLike {
+  frames = 0;
+  saves = 0;
+  restores = 0;
+  aligns = 0;
+  flushes = 0;
+  draws = 0;
+  deleted = false;
+
+  beginFrame(_clear?: boolean): void {
+    this.frames += 1;
+  }
+
+  save(): void {
+    this.saves += 1;
+  }
+
+  restore(): void {
+    this.restores += 1;
+  }
+
+  align(_fit: unknown, _alignment: unknown, _frame: RiveAabb, _content: RiveAabb): void {
+    this.aligns += 1;
+  }
+
+  flush(): void {
+    this.flushes += 1;
+  }
+
+  delete(): void {
+    this.deleted = true;
+  }
+}
+
+/** What a fake runtime should hand back. */
+export interface FakeRuntimeSpec {
+  inputs?: FakeInputSpec[];
+  artboards?: Array<{ name: string; stateMachines?: string[] }>;
+  /** Throw from `load()` (a corrupt `.riv` / decode failure). */
+  failLoad?: Error;
+  /** Throw from `makeRenderer()` (no canvas context). */
+  failRenderer?: Error;
+}
+
+/** The recording runtime (the object the loader resolves). */
+export class FakeRuntime implements RiveRuntimeLike {
+  readonly Fit: Record<string, number> = { fill: 0, contain: 1, cover: 2 };
+  readonly Alignment: Record<string, unknown> = {
+    center: { x: 0, y: 0 },
+    topCenter: { x: 0, y: -1 },
+  };
+  readonly SMIInput = { ...FAKE_INPUT_TYPES };
+  readonly StateMachineInstance: new (
+    stateMachine: unknown,
+    artboard: RiveArtboardLike,
+  ) => FakeStateMachineInstance;
+
+  readonly loads: Uint8Array[] = [];
+  readonly files: FakeFile[] = [];
+  readonly renderers: FakeRenderer[] = [];
+  readonly instances: FakeStateMachineInstance[] = [];
+  /** Every input write/fire, across instances, in frame order. */
+  readonly timeline: FakeInputEvent[] = [];
+  resolveFrames = 0;
+  private readonly spec: FakeRuntimeSpec;
+
+  constructor(spec: FakeRuntimeSpec = {}) {
+    this.spec = spec;
+    const runtime = this;
+    this.StateMachineInstance = class extends FakeStateMachineInstance {
+      constructor(stateMachine: unknown, artboard: RiveArtboardLike) {
+        super(runtime.spec, stateMachine, artboard, runtime.timeline);
+        runtime.instances.push(this);
+      }
+    };
+  }
+
+  async load(buffer: Uint8Array): Promise<FakeFile> {
+    this.loads.push(buffer);
+    if (this.spec.failLoad) throw this.spec.failLoad;
+    const file = new FakeFile(
+      this.spec.artboards ?? [{ name: "Character", stateMachines: ["Main"] }],
+    );
+    this.files.push(file);
+    return file;
+  }
+
+  makeRenderer(_canvas: unknown): FakeRenderer {
+    if (this.spec.failRenderer) throw this.spec.failRenderer;
+    const renderer = new FakeRenderer();
+    this.renderers.push(renderer);
+    return renderer;
+  }
+
+  resolveAnimationFrame(): void {
+    this.resolveFrames += 1;
+  }
+}
+
+/** A stand-in canvas the structural `makeRenderer` accepts. */
+export function fakeCanvas(width = 640, height = 480): HTMLCanvasElement {
+  return { width, height, getContext: () => null } as unknown as HTMLCanvasElement;
+}

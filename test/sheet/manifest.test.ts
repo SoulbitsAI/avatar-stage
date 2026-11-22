@@ -313,3 +313,68 @@ describe("subset fallback (decision #4)", () => {
     expect(resolveEntryKey(manifestOf({ entries: {} }), "joy")).toBeNull();
   });
 });
+
+describe("plugin-namespaced keys (open question #13)", () => {
+  const manifest = manifestOf({
+    entries: {
+      neutral: { sources: ["/neutral.mp4"] },
+      joy: { sources: ["/joy.mp4"] },
+      trust: { sources: ["/trust.mp4"] },
+    },
+  });
+
+  it("bridges a plugin-namespaced emitted key to the authored entry", () => {
+    expect(resolveEntryKey(manifest, "plugin:soulbits.desktop.ui:joy")).toEqual({
+      key: "joy",
+      exact: false,
+      fallback: false,
+      reason: "namespace",
+    });
+  });
+
+  it("bridges a bare emitted key to a namespaced authored entry", () => {
+    const namespaced = manifestOf({
+      entries: {
+        neutral: { sources: ["/neutral.mp4"] },
+        "plugin:acme.game:wink": { sources: ["/wink.mp4"] },
+      },
+    });
+    expect(resolveEntryKey(namespaced, "wink")).toEqual({
+      key: "plugin:acme.game:wink",
+      exact: false,
+      fallback: false,
+      reason: "namespace",
+    });
+  });
+
+  it("strips namespaces inside a compound key", () => {
+    expect(resolveEntryKey(manifest, "plugin:acme.game:joy+trust")).toMatchObject({
+      key: "joy",
+      fallback: true,
+      reason: "namespace",
+    });
+  });
+
+  it("still steps an unknown namespaced key to neutral", () => {
+    expect(resolveEntryKey(manifest, "plugin:acme.game:excited")).toEqual({
+      key: NEUTRAL_KEY,
+      exact: false,
+      fallback: true,
+      reason: "neutral",
+    });
+  });
+
+  it("prefers an exact namespaced entry over its bare spelling", () => {
+    const both = manifestOf({
+      entries: {
+        joy: { sources: ["/joy.mp4"] },
+        "plugin:acme.game:joy": { sources: ["/game-joy.mp4"] },
+      },
+    });
+    expect(resolveEntryKey(both, "plugin:acme.game:joy")).toMatchObject({
+      key: "plugin:acme.game:joy",
+      exact: true,
+      reason: "exact",
+    });
+  });
+});

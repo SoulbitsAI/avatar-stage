@@ -285,6 +285,12 @@ export class SheetAdapter implements StageAdapter {
         this.loggedFallbacks.add(detail);
         this.log(`sheet: expression key not in appearance subset; ${detail}`);
       }
+    } else if (resolved.reason === "namespace") {
+      const detail = `${requested} -> ${resolved.key}`;
+      if (!this.loggedFallbacks.has(detail)) {
+        this.loggedFallbacks.add(detail);
+        this.log(`sheet: resolved plugin-namespaced key; ${detail}`);
+      }
     }
     this.player.show(resolved.key, {
       crossfadeMs,

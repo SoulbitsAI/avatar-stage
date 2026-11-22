@@ -44,6 +44,7 @@
  */
 
 import type { AppearanceManifest } from "../../adapter.js";
+import { matchAvailableKey, splitCompoundKey } from "../../keys.js";
 
 /** Variant id this adapter renders. */
 export const SHEET_VARIANT = "sheet";
@@ -418,7 +419,13 @@ export function sheetEntryKind(entry: SheetEntry): SheetSourceKind {
 // ---------------------------------------------------------------------------
 
 /** Why an entry key was chosen. */
-export type SheetKeyResolutionReason = "exact" | "compound" | "neutral" | "first" | "empty";
+export type SheetKeyResolutionReason =
+  | "exact"
+  | "namespace"
+  | "compound"
+  | "neutral"
+  | "first"
+  | "empty";
 
 /** Result of `resolveEntryKey`. */
 export interface SheetKeyResolution {
@@ -431,8 +438,6 @@ export interface SheetKeyResolution {
   reason: SheetKeyResolutionReason;
 }
 
-const COMPOUND_SPLIT = /[\s+&,|/]+/;
-
 /**
  * Resolve an emitted expression key against the appearance's entry subset.
  *
@@ -440,9 +445,12 @@ const COMPOUND_SPLIT = /[\s+&,|/]+/;
  * adapter resolves **one step toward neutral**:
  *
  *   1. exact key match;
- *   2. for a compound key (`joy+trust`, `joy & trust`), the first component;
- *   3. `neutral`;
- *   4. the first entry in authored order (deterministic last resort).
+ *   2. namespace-aware match (open question #13): `plugin:<id>:<key>` finds the
+ *      authored bare `key`, and a bare key finds its namespaced spelling;
+ *   3. for a compound key (`joy+trust`, `joy & trust`), the first component that
+ *      matches (each component namespace-aware);
+ *   4. `neutral`;
+ *   5. the first entry in authored order (deterministic last resort).
  *
  * Returns `null` when the manifest is empty.
  */
@@ -452,15 +460,27 @@ export function resolveEntryKey(
 ): SheetKeyResolution | null {
   if (manifest.entries.size === 0) return null;
   const wanted = requested.trim();
-  if (wanted !== "" && manifest.entries.has(wanted)) {
-    return { key: wanted, exact: true, fallback: false, reason: "exact" };
+  const match = matchAvailableKey(wanted, manifest.entries.keys());
+  if (match) {
+    return {
+      key: match.key,
+      exact: match.reason === "exact",
+      fallback: false,
+      reason: match.reason,
+    };
   }
 
-  const components = wanted.split(COMPOUND_SPLIT).filter((part) => part !== "");
+  const components = splitCompoundKey(wanted);
   if (components.length > 1) {
     for (const part of components) {
-      if (manifest.entries.has(part)) {
-        return { key: part, exact: false, fallback: true, reason: "compound" };
+      const componentMatch = matchAvailableKey(part, manifest.entries.keys());
+      if (componentMatch) {
+        return {
+          key: componentMatch.key,
+          exact: false,
+          fallback: true,
+          reason: componentMatch.reason === "namespace" ? "namespace" : "compound",
+        };
       }
     }
   }

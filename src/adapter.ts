@@ -28,6 +28,42 @@ export const STAGE_VARIANTS = ["sheet", "rive", "vrm", "stream"] as const;
 export type KnownStageVariant = (typeof STAGE_VARIANTS)[number];
 
 /**
+ * One resolved asset of the engine's variant manifest.
+ *
+ * Mirrors `avatarManifestAssetDTO` (`management/routes_avatar.go`) — the `assets`
+ * field the engine's resolved manifest (`GET /api/avatar/library/:id/manifest`)
+ * actually emits. `url` is the immutable, id-addressed asset route
+ * (`/api/avatar/assets/:id`); `content_sha256` is for dedupe/integrity and never
+ * appears in a URL.
+ */
+export interface AppearanceAsset {
+  /** Asset id — also the capability token inside `url`. */
+  id?: string;
+  /** Variant asset kind (`clip`, `still`, `poster`, `riv`, `vrm`, …). */
+  kind?: string;
+  /** MIME type when the engine probed one. */
+  mime?: string;
+  width?: number | null;
+  height?: number | null;
+  /** Duration in ms for timed media (`null`/absent otherwise). */
+  duration_ms?: number | null;
+  byte_size?: number;
+  /** Content hash (dedupe/ETag/integrity), never a URL. */
+  content_sha256?: string;
+  /** Id-addressed asset URL. */
+  url: string;
+  poster_url?: string;
+  thumb_url?: string;
+  /** Meaning is variant-owned (`stacked: true` for the sheet stacked-alpha pass). */
+  flags?: Record<string, unknown>;
+  usable?: boolean;
+  reject_reasons?: string[];
+  warnings?: string[];
+  /** Forward compatibility for fields a newer engine adds. */
+  [key: string]: unknown;
+}
+
+/**
  * The appearance manifest handed to an adapter.
  *
  * The core only needs `id` (the appearance binding) and `variant`; everything
@@ -52,8 +88,12 @@ export interface AppearanceManifest {
    * use their fallback (e.g. VRM's vowel approximation).
    */
   viseme_map?: Record<string, string>;
-  /** Variant-owned asset descriptors. */
-  assets?: Record<string, unknown>;
+  /**
+   * Resolved assets of the library item, exactly as the engine emits them (an
+   * **array** — `avatarManifestDTO.assets`). Adapters index it by `id` /
+   * `content_sha256` to substitute authored asset references with URLs.
+   */
+  assets?: AppearanceAsset[];
   /** Forward compatibility for variant-specific fields. */
   [key: string]: unknown;
 }

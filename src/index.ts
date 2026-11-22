@@ -130,6 +130,7 @@ export {
   resolveTransitionMs,
   unregisterAdapter,
   type AdapterCreateOptions,
+  type AppearanceAsset,
   type AppearanceManifest,
   type KnownStageVariant,
   type RegisterAdapterOptions,
@@ -140,6 +141,23 @@ export {
   type TransitionOptions,
   type TransitionReason,
 } from "./adapter.js";
+
+/**
+ * Plugin-key namespace resolution (open question #13): the shared exact-then-
+ * namespace match both adapters and hosts use for `plugin:<id>:<key>` keys.
+ */
+export {
+  COMPOUND_KEY_SPLIT,
+  PLUGIN_KEY_PREFIX,
+  bareKeyOf,
+  matchAvailableKey,
+  parsePluginKey,
+  pluginNamespacedKey,
+  splitCompoundKey,
+  type AvailableKeyMatch,
+  type AvailableKeyMatchReason,
+  type PluginKeyParts,
+} from "./keys.js";
 
 export {
   BRIDGE_CHANNEL,
