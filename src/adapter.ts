@@ -1,0 +1,225 @@
+/**
+ * Adapter registry + the adapter lifecycle contract.
+ *
+ * One bundle, two hosts: the core never touches host APIs. A variant
+ * (`sheet`, `rive`, `vrm`, …) registers a factory here; `createStage()`
+ * (see `stage.ts`) instantiates it and feeds it reducer output.
+ *
+ * ## Composition rules an adapter MUST follow
+ *
+ *   - `update(state, dtMs)` applies body/stance/expression pose. It MUST NOT
+ *     write a mouth/viseme channel.
+ *   - `setSpeaking(viseme, amplitude)` writes the mouth. It is always invoked
+ *     *after* `update()` for the same frame (viseme-compositing-last).
+ *   - `transition(state, {crossfadeMs})` blends pose. `crossfadeMs === 0` means
+ *     snap (reduced motion).
+ *   - `loadAppearance(manifest)` swaps assets. Unknown manifest fields are
+ *     preserved by the core so adapters can own their own schema version.
+ */
+
+import type { AvatarStageState } from "./reducer.js";
+import type { Viseme } from "./viseme.js";
+
+/** Where an adapter mounts. Desktop passes the stage element, app passes the WebView body. */
+export type StageMountTarget = HTMLElement | OffscreenCanvas | HTMLCanvasElement;
+
+/** Variant ids the plan reserves. Adapters may register further ids. */
+export const STAGE_VARIANTS = ["sheet", "rive", "vrm", "stream"] as const;
+export type KnownStageVariant = (typeof STAGE_VARIANTS)[number];
+
+/**
+ * The appearance manifest handed to an adapter.
+ *
+ * The core only needs `id` (the appearance binding) and `variant`; everything
+ * else is variant-owned. Unknown fields are preserved (`Record<string,
+ * unknown>`), so a newer engine can ship fields an older bundle ignores.
+ */
+export interface AppearanceManifest {
+  /** Appearance binding id (`CharacterAppearanceSync.id`). */
+  id: string;
+  /** Variant discriminator, e.g. `"sheet"`. */
+  variant: string;
+  /** Library item backing the binding. */
+  library_item_id?: string;
+  label?: string;
+  /**
+   * Expression key -> variant-native target (Rive input, VRM preset, sheet entry
+   * name). Missing keys fall back to the adapter's own defaults.
+   */
+  expression_map?: Record<string, string>;
+  /**
+   * Canonical viseme -> variant-native morph/input name. Adapters with no entry
+   * use their fallback (e.g. VRM's vowel approximation).
+   */
+  viseme_map?: Record<string, string>;
+  /** Variant-owned asset descriptors. */
+  assets?: Record<string, unknown>;
+  /** Forward compatibility for variant-specific fields. */
+  [key: string]: unknown;
+}
+
+/** Why a transition was requested. Adapters may pick different curves per reason. */
+export type TransitionReason = "expression" | "appearance" | "speaking" | "initial";
+
+/** Transition budget handed to the adapter for one change. */
+export interface TransitionOptions {
+  /**
+   * Crossfade budget in ms. `0` = snap to the new pose (reduced motion).
+   * Defaults per host: 300 desktop, 180-220 phone, 0 reduced-motion.
+   */
+  crossfadeMs: number;
+  reason: TransitionReason;
+}
+
+/** Options the registry passes to a factory. */
+export interface AdapterCreateOptions {
+  /** Mount target, when the host already has one (the stage mounts explicitly otherwise). */
+  target?: StageMountTarget | undefined;
+  /** Transition budget chosen at stage creation. */
+  transitionMs: number;
+  /** Host-clock now (ms), injected so adapters stay testable. */
+  now: () => number;
+  /** Variant-owned options passed through verbatim from `createStage`. */
+  options?: Record<string, unknown>;
+}
+
+/**
+ * The lifecycle contract every variant implements.
+ *
+ * All members may be synchronous or async; `createStage` awaits the async ones.
+ */
+export interface StageAdapter {
+  /** Variant id this adapter renders (must match the registered id). */
+  readonly variant: string;
+
+  /** Attach to a host element and render the first frame. */
+  mount(target: StageMountTarget, state: AvatarStageState): void | Promise<void>;
+
+  /**
+   * Advance the pose/body by `dtMs` and apply `state`. MUST NOT write the mouth
+   * channel: `setSpeaking` is called immediately after (compositing-last).
+   */
+  update(state: AvatarStageState, dtMs: number): void;
+
+  /**
+   * Write the mouth for this frame. Called after `update()` on every frame.
+   * `viseme === null` means silence (mouth closed / neutral).
+   */
+  setSpeaking(viseme: Viseme | null, amplitude: number): void;
+
+  /** Swap the rendered appearance. Unknown manifest fields must be ignored. */
+  loadAppearance(manifest: AppearanceManifest): void | Promise<void>;
+
+  /** Blend toward `state` over `options.crossfadeMs` (0 = snap). */
+  transition(state: AvatarStageState, options: TransitionOptions): void;
+
+  /** Release GPU/media/decoder resources. Must be safe to call twice. */
+  destroy(): void;
+}
+
+/** Factory signature registered per variant. */
+export type StageAdapterFactory = (options: AdapterCreateOptions) => StageAdapter;
+
+/** Thrown when a variant is registered twice without `override`. */
+export class DuplicateAdapterError extends Error {
+  constructor(variant: string) {
+    super(`an adapter is already registered for variant "${variant}"`);
+    this.name = "DuplicateAdapterError";
+  }
+}
+
+const registry = new Map<string, StageAdapterFactory>();
+
+/** Options for `registerAdapter`. */
+export interface RegisterAdapterOptions {
+  /** Replace an existing registration (hot reload / test isolation). */
+  override?: boolean;
+}
+
+/**
+ * Register a variant factory. Throws `DuplicateAdapterError` unless `override`
+ * is set, so a typo cannot silently replace the shipped adapter.
+ */
+export function registerAdapter(
+  variant: string,
+  factory: StageAdapterFactory,
+  options: RegisterAdapterOptions = {},
+): void {
+  const key = normalizeVariant(variant);
+  if (registry.has(key) && options.override !== true) {
+    throw new DuplicateAdapterError(key);
+  }
+  registry.set(key, factory);
+}
+
+/** Remove a registration (returns whether one existed). */
+export function unregisterAdapter(variant: string): boolean {
+  return registry.delete(normalizeVariant(variant));
+}
+
+/** Look up a factory. */
+export function getAdapterFactory(variant: string): StageAdapterFactory | undefined {
+  return registry.get(normalizeVariant(variant));
+}
+
+/** Is a variant registered? */
+export function hasAdapter(variant: string): boolean {
+  return registry.has(normalizeVariant(variant));
+}
+
+/** All registered variant ids (insertion order). */
+export function listAdapterVariants(): string[] {
+  return [...registry.keys()];
+}
+
+/** Test-only: drop every registration. */
+export function resetAdapterRegistry(): void {
+  registry.clear();
+}
+
+function normalizeVariant(variant: string): string {
+  return variant.trim().toLowerCase();
+}
+
+// ---------------------------------------------------------------------------
+// Transition (crossfade) budgets — shared with phase 2-3
+// ---------------------------------------------------------------------------
+
+/**
+ * The R4-adopted crossfade budgets. The host picks one at stage creation and
+ * passes it as `transitionMs`; the core never guesses the device class.
+ */
+export const TRANSITION_BUDGETS = {
+  /** Desktop (Wails webview). */
+  desktop: 300,
+  /** Phone (RN WebView). R4 allows 180-220 ms; 200 is the midpoint. */
+  phone: 200,
+  /** `prefers-reduced-motion` — snap. */
+  reducedMotion: 0,
+} as const;
+
+/** The ranges the plan pins, for hosts that tune inside them. */
+export const TRANSITION_BUDGET_RANGE = {
+  desktop: { min: 300, max: 300 },
+  phone: { min: 180, max: 220 },
+  reducedMotion: { min: 0, max: 0 },
+} as const;
+
+/** Host class shorthand accepted by `resolveTransitionMs`. */
+export type TransitionBudgetName = keyof typeof TRANSITION_BUDGETS;
+
+/**
+ * Resolve a host class (or an explicit number) to a crossfade budget.
+ * An explicit number wins; it is clamped to >= 0 and rounded.
+ */
+export function resolveTransitionMs(
+  budget: TransitionBudgetName | number,
+  options: { reducedMotion?: boolean } = {},
+): number {
+  if (options.reducedMotion) return TRANSITION_BUDGETS.reducedMotion;
+  if (typeof budget === "number") {
+    if (!Number.isFinite(budget) || budget <= 0) return 0;
+    return Math.round(budget);
+  }
+  return TRANSITION_BUDGETS[budget];
+}

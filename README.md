@@ -1,0 +1,266 @@
+# @soulbitsai/avatar-stage
+
+Framework-free core of the Soulbits avatar stage: the engine **event model**, a
+pure **event reducer**, an **adapter registry** with a lifecycle contract, the
+canonical **viseme model**, and the **RN ↔ WebView bridge protocol**.
+
+One bundle, two hosts:
+
+- **Desktop** (Wails webview) imports the bundle directly.
+- **App** (React Native) hosts the bundle inside a single WebView and talks to it
+  over `postMessage` envelopes.
+
+Nothing in this package touches host APIs. The clock, the frame scheduler, the
+fetch implementation and the renderer are injected, so the core runs unchanged in
+a browser, a WebView, a React Native shim and in Node tests.
+
+> **Status: 0.x.** Semver applies from `0.1.0`: breaking changes bump the minor
+> while the major is `0`. The wire contract (engine payload tags, bridge envelope
+> version) is versioned independently — see [Contract checks](#contract-checks).
+
+```bash
+npm install @soulbitsai/avatar-stage
+```
+
+## Model
+
+```
+engine events ──► bridge envelope (v:1, ≤60 Hz) ──► reducer (pure state)
+                                                     │
+                                                     ▼
+                                    adapter registry ──► variant adapter
+                                       (sheet/rive/vrm)
+```
+
+### 1. Reducer — `src/reducer.ts`
+
+`reduce(state, event) => state` is pure: no clock, no randomness, no host APIs.
+The only time source is the optional `t` (host-clock ms) on each event, which is
+what makes snapshot replay deterministic.
+
+State:
+
+```ts
+interface AvatarStageState {
+  entityId: string | null;
+  expression: { key: string; set: string | null; source: string | null; entityId; messageId };
+  stance: string | null;
+  appearance: { bindingId; libraryItemId; label; visibility; expressionKeys; stanceKeys; preview; reason } | null;
+  speaking: { active: boolean; amplitude: number; viseme: Viseme | null; startedAt; until };
+  listening: boolean;
+  thinking: boolean;
+  lastEventAt: number | null;   // host-clock ms
+  warnings: StageWarning[];     // deduplicated by (code, detail)
+  vocabulary: { set; pluginId; expressions; stances; mergeNote } | null;
+}
+```
+
+Rules worth knowing:
+
+- **Unknown expression keys never crash.** Once the effective vocabulary is
+  known (`EXPRESSION_SET`), an unknown key degrades to `neutral` and adds an
+  `unknown_expression_key` warning. Before a vocabulary exists there is nothing
+  to validate against, so keys pass through. Unknown stances resolve to `null`
+  with `unknown_stance_key`.
+- **The face holds its last key between events.** An `AI_EXPRESSION_UPDATE`
+  without `expression_key` (legacy payload) does not reset the expression.
+- **Foreign-entity events are ignored** with one `foreign_entity` warning: the
+  engine broadcasts expression updates to every session of the entity owner.
+- **Replay converges.** Re-applying the same event stream, or re-applying the
+  snapshot, yields an identical state (tested). Warnings dedupe, the speaking
+  window is derived (`until`), nothing counts up.
+
+### 2. Adapters — `src/adapter.ts` + `src/stage.ts`
+
+```ts
+interface StageAdapter {
+  readonly variant: string;
+  mount(target, state): void | Promise<void>;
+  update(state, dtMs): void;                 // pose only — never the mouth
+  setSpeaking(viseme: Viseme | null, amplitude: number): void; // mouth — always last
+  loadAppearance(manifest: AppearanceManifest): void | Promise<void>;
+  transition(state, { crossfadeMs, reason }): void;
+  destroy(): void;
+}
+```
+
+Register one factory per variant:
+
+```ts
+import { registerAdapter, createStage } from "@soulbitsai/avatar-stage";
+
+registerAdapter("sheet", (options) => createSheetAdapter(options));
+
+const stage = await createStage({
+  variant: "sheet",
+  manifestUrl: "/api/avatar/appearances/<id>/manifest",
+  canvas: document.getElementById("stage")!,
+  transitionMs: 300,          // host passes its budget (see below)
+  now: () => performance.now(),
+  onWarning: (warning) => console.warn(warning),
+});
+
+stage.dispatch({ type: "AI_EXPRESSION_UPDATE", payload: expressionPayload, t: Date.now() });
+stage.applySnapshot(snapshot);  // GET /api/avatar/entities/:id/state
+stage.start();                  // begins the rAF/timer loop
+```
+
+Frame order guarantees the viseme-compositing-last rule at the orchestration
+level: `transition` → `update` (pose) → `setSpeaking` (mouth), every frame.
+
+`createStage` never starts itself (`autoStart` is opt-in); the host owns the
+lifecycle. If `requestAnimationFrame` exists it is used, otherwise a 16 ms timer
+drives the loop; tests can inject a scheduler or call `stage.tick(now)` directly.
+
+#### Crossfade budget (shared with the sheet adapter)
+
+The plan adopts **300 ms desktop / 180–220 ms phone / 0 reduced-motion**. The
+host chooses and passes it at creation; the core never guesses the device class:
+
+```ts
+import { TRANSITION_BUDGETS, resolveTransitionMs } from "@soulbitsai/avatar-stage";
+
+TRANSITION_BUDGETS.desktop;      // 300
+TRANSITION_BUDGETS.phone;        // 200 (inside the 180-220 range)
+TRANSITION_BUDGETS.reducedMotion; // 0
+resolveTransitionMs("phone", { reducedMotion: true }); // 0
+```
+
+### 3. Visemes — `src/viseme.ts`
+
+Canonical set (VRM-ecosystem naming):
+
+```
+sil  aa  E  I  O  U  MB  FV  TH  DD  kk  CH  SS  nn  RR
+```
+
+Hosts map their analyzer output into this set (`normalizeViseme()` handles
+VRM 0.x `A/I/U/E/O`, VRM 1.0 `aa/ih/ou/ee/oh`, Oculus `PP/FF` and single-letter
+phoneme aliases). Adapters map it onto native morphs/inputs; `toVrm1Preset()`
+gives the VRM 1.0 vowel plus a documented fallback for consonants.
+
+Shared helpers: `rmsAmplitude()` (PCM window → 0..1 with gain/noise floor) and
+`envelopeStep()` / `envelopeFromLevels()` (attack/release smoothing with a
+floor).
+
+**Viseme-compositing-last** is the rule that the mouth wins over pose morphs:
+
+- adapters apply expression/stance pose in `update()` and must leave the mouth
+  neutral there;
+- `compositeVisemesLast()` writes pose then viseme by construction;
+- `createMouthWriteGuard()` is an optional guard that throws `VisemeOrderError`
+  when a viseme is written before the pose (use it in adapter tests).
+
+### 4. Bridge — `src/bridge.ts`
+
+Envelopes, both directions, `v: 1`:
+
+| type          | direction      | carries                                        |
+| ------------- | -------------- | ---------------------------------------------- |
+| `stage/event` | host → stage   | one `StageEvent` (engine payloads verbatim)    |
+| `stage/state` | stage → host   | wire projection of the state (telemetry)       |
+| `stage/ready` | stage → host   | `variant`, `manifestId`, `transitionMs`         |
+| `host/clock`  | both           | host clock reading / stage clock request       |
+
+```ts
+import {
+  createHostClock, createBridgeBatcher, decodeEnvelope, encodeEnvelope,
+} from "@soulbitsai/avatar-stage";
+
+// stage side
+const clock = createHostClock({ now: () => performance.now() });
+const onMessage = (raw: string) => {
+  const decoded = decodeEnvelope(raw);
+  if (!decoded.ok) return; // log-and-drop; never throw on foreign traffic
+  if (decoded.envelope.type === "host/clock") clock.apply(decoded.envelope);
+  if (decoded.envelope.type === "stage/event") stage.dispatch(decoded.envelope.event);
+};
+```
+
+- **Clock:** `offset = hostNow − stageNow` at handshake; half of a reported
+  round trip is added for one-way compensation. Stage timestamps become host
+  timestamps via `toHostClock()`.
+- **Batching:** at most one flush per `1000/60` ms (≤60 Hz). One envelope per
+  channel, **latest-wins**; the viseme channel **coalesces** into a single
+  envelope carrying the window's peak amplitude, so a fast lip-sync source never
+  loses a loud frame.
+- **Backpressure:** a slow consumer drops the oldest pose, never queues a
+  backlog. `stats()` exposes `enqueued / flushed / coalesced / dropped`.
+
+### Event contract
+
+Consumed engine events (values copied verbatim from `events/events.go`):
+
+| event                            | drives                      |
+| -------------------------------- | --------------------------- |
+| `AI_EXPRESSION_UPDATE`           | `expression`, `stance`      |
+| `APPEARANCE_UPDATE`              | `appearance` (hot swap)     |
+| `EXPRESSION_SET`                 | `vocabulary` (effective set)|
+| `ENTITY_UTTERANCE`               | `speaking` window           |
+| `ENTITY_UTTERANCE_EDIT`          | `speaking` window           |
+| `STT_SPEECH_STARTED/STOPPED`     | `listening`                 |
+| `STT_START_LISTEN/STOP_LISTEN`   | `listening`                 |
+| `TYPING_INDICATOR`               | `thinking`                  |
+| `AVATAR_V1_REQUEST_CAPABILITIES` | (host answers a register)   |
+| `AVATAR_V1_PRESENCE_REJECTED`    | (host tears down the stage) |
+
+Also typed (outbound, for the register handshake): `AVATAR_V1_REGISTER_EXPRESSIONS`,
+`AVATAR_V1_REGISTER_STANCES`. Stage-local events: `stage/snapshot`,
+`host/viseme`, `host/playback`.
+
+## Contract checks
+
+Engine payload tags are **snake_case and mirrored exactly** — `expression_key`,
+`expression_set`, `stance_key`, `source`, `emotional_state`, `facial_expression`,
+`dominant_emotion`, `dominant_intensity`, `intensity_label`,
+`emotion_intensities`, `emotion_baselines`, `active_dyads`, `top_emotions`,
+`entity_id`, `message_id`; utterance `message_id / entity_id / type / content /
+audio / audio_file / audio_type / audio_duration`; appearance binding
+`expression_keys_json / stance_keys_json / is_active / …`; snapshot
+`current_expression / active_appearance / available_appearances /
+expression_set_ref`.
+
+Sources: `modules/cognition/base.go`, `events/events.go`, `avatar/handlers.go`,
+`management/routes_avatar_state.go`, `database/models/avatar.go`,
+`modules/cognition.go`.
+
+**This is a manual diff until an auto-generated schema exists.** `test/fixtures/`
+holds raw JSON samples copied from the Go shapes and
+`test/payload-fidelity.test.ts` asserts their **exact key sets** plus the event
+type strings — so an engine rename fails CI instead of shipping silently. When
+the engine changes a tag, update the fixture, the interface and the key list in
+one commit (see `test/fixtures/README.md`).
+
+## Development
+
+```bash
+npm install
+npm run typecheck   # tsc --noEmit, strict
+npm test            # vitest (pure logic, no DOM required)
+npm run build       # tsup -> dist/index.js (ESM) + dist/index.cjs + .d.ts/.d.cts
+```
+
+CI (`.github/workflows/ci.yml`) runs typecheck, tests and the build on Node 20
+and 22 for every push to `main` and every pull request.
+
+### Publishing
+
+**Publishing is gated on the operator.** Tagging `v<version>` (matching
+`package.json`) triggers `.github/workflows/publish.yml`, which:
+
+1. re-runs typecheck, tests and the build,
+2. verifies the tag matches the package version,
+3. **fails with a clear error when `NPM_TOKEN` is not configured**, and
+4. publishes `@soulbitsai/avatar-stage` (`--access public`) only then.
+
+The job also sits behind the `npm-publish` environment, so a manual reviewer can
+be required. Before the first publish the operator has to create/hold the
+`@soulbitsai` npm scope and add the `NPM_TOKEN` repository secret. Provenance
+(`--provenance`) can be enabled afterwards; it is intentionally not on while the
+wiring is pending.
+
+## License
+
+Apache-2.0 — see [LICENSE](./LICENSE). That file is the upstream Apache-2.0 text
+and does not require a separate `NOTICE`; source files carry no per-file license
+header (the repository-level license governs). Do not edit `LICENSE`.

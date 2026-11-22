@@ -1,0 +1,167 @@
+/**
+ * `@soulbitsai/avatar-stage` — the framework-free avatar stage core shared by
+ * the Wails webview (desktop) and the RN app's single WebView.
+ *
+ * Model:
+ *
+ *   engine events ──► bridge (v:1 envelopes, ≤60 Hz) ──► reducer (pure)
+ *                                                        │
+ *                                                        ▼
+ *                                   adapter registry ──► variant adapter
+ *
+ * Nothing here touches host APIs: clock, scheduler, fetch and the adapter are
+ * injected. Rendering libraries live in the adapters (phases 2-3/6/7).
+ */
+
+export {
+  BRIDGE_ENVELOPE_VERSION,
+  ENGINE_EVENT_TYPE,
+  STAGE_EVENT_TYPES,
+  STAGE_LOCAL_EVENT_TYPE,
+  fromEngineEvent,
+  isStageEvent,
+  isStageEventType,
+  type ActiveDyad,
+  type AiExpressionUpdateEvent,
+  type AppearancePreview,
+  type AppearanceUpdateEvent,
+  type AppearanceUpdatePayload,
+  type AvatarPresenceRejectedEvent,
+  type AvatarRegisterEvent,
+  type AvatarRequestCapabilitiesEvent,
+  type AvatarStateSnapshot,
+  type CharacterAppearanceSync,
+  type CharacterExpressionPayload,
+  type EffectiveSet,
+  type EffectiveSetEntry,
+  type EngineEventType,
+  type EntityUtteranceEditEvent,
+  type EntityUtteranceEvent,
+  type ExpressionSetEvent,
+  type ExpressionSetPayload,
+  type ExpressionSetRef,
+  type HostPlaybackEvent,
+  type HostVisemeEvent,
+  type PresenceRejectedPayload,
+  type PresenceSummary,
+  type RegisterEntryPayload,
+  type RegisterPayload,
+  type RequestCapabilitiesPayload,
+  type SnapshotEvent,
+  type StageEvent,
+  type StageEventBase,
+  type StageEventType,
+  type StageLocalEventType,
+  type SttSpeechEvent,
+  type TopEmotionEntry,
+  type TypingIndicatorEvent,
+  type TypingIndicatorPayload,
+  type UtterancePayload,
+} from "./events.js";
+
+export {
+  NEUTRAL_EXPRESSION_KEY,
+  applySnapshot,
+  createInitialState,
+  parseKeyList,
+  reduce,
+  reduceAll,
+  type AvatarStageState,
+  type InitialStateOptions,
+  type StageAppearanceState,
+  type StageExpressionState,
+  type StageSpeakingState,
+  type StageState,
+  type StageVocabulary,
+  type StageWarning,
+  type StageWarningCode,
+} from "./reducer.js";
+
+export {
+  CANONICAL_VISEMES,
+  VISEME_ALIASES,
+  VRM1_FALLBACK_OF_VISEME,
+  VRM1_PRESET_OF_VISEME,
+  VRM1_VISEME_PRESETS,
+  VisemeOrderError,
+  compositeVisemesLast,
+  createMouthWriteGuard,
+  envelopeFromLevels,
+  envelopeStep,
+  isViseme,
+  normalizeViseme,
+  rmsAmplitude,
+  toVrm1Preset,
+  type EnvelopeOptions,
+  type MouthCompositeHooks,
+  type MouthFrame,
+  type MouthWriteGuard,
+  type RmsOptions,
+  type Viseme,
+  type Vrm1VisemePreset,
+} from "./viseme.js";
+
+export {
+  DuplicateAdapterError,
+  STAGE_VARIANTS,
+  TRANSITION_BUDGETS,
+  TRANSITION_BUDGET_RANGE,
+  getAdapterFactory,
+  hasAdapter,
+  listAdapterVariants,
+  registerAdapter,
+  resetAdapterRegistry,
+  resolveTransitionMs,
+  unregisterAdapter,
+  type AdapterCreateOptions,
+  type AppearanceManifest,
+  type KnownStageVariant,
+  type RegisterAdapterOptions,
+  type StageAdapter,
+  type StageAdapterFactory,
+  type StageMountTarget,
+  type TransitionBudgetName,
+  type TransitionOptions,
+  type TransitionReason,
+} from "./adapter.js";
+
+export {
+  BRIDGE_CHANNEL,
+  BRIDGE_MESSAGE_TYPE,
+  DEFAULT_BRIDGE_INTERVAL_MS,
+  channelOf,
+  createBridgeBatcher,
+  createHostClock,
+  decodeEnvelope,
+  encodeEnvelope,
+  hostClockHandshake,
+  toWireState,
+  type BridgeBatcher,
+  type BridgeBatcherOptions,
+  type BridgeBatcherStats,
+  type BridgeChannel,
+  type BridgeEnvelope,
+  type BridgeEnvelopeType,
+  type BridgeMessageType,
+  type DecodeResult,
+  type DropPolicy,
+  type HostClock,
+  type HostClockEnvelope,
+  type HostClockOptions,
+  type StageEventEnvelope,
+  type StageReadyEnvelope,
+  type StageStateEnvelope,
+  type WireStageState,
+} from "./bridge.js";
+
+export {
+  StageError,
+  createStage,
+  defaultFrameScheduler,
+  type CreateStageOptions,
+  type FrameScheduler,
+  type Stage,
+  type StageErrorCode,
+  type StageFetchLike,
+  type StageFetchResponse,
+} from "./stage.js";

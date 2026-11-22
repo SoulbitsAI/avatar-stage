@@ -46,3 +46,8 @@ next-env.d.ts
 .eslintcache
 .turbo
 .swc
+
+# build output (avatar-stage)
+/dist
+*.tgz
+

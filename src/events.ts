@@ -1,0 +1,477 @@
+/**
+ * Engine event model for the avatar stage.
+ *
+ * Every payload interface below mirrors the JSON tags of the Go engine struct
+ * that produces the event. The tags are **snake_case** and are copied verbatim;
+ * the checklist to diff against is
+ *
+ *   - `modules/cognition/base.go`  -> `CharacterExpression`
+ *   - `events/events.go`          -> `EVENT_TYPE_*` constants, `Utterance`
+ *   - `avatar/handlers.go`        -> `EXPRESSION_SET` preload, presence rejection
+ *   - `avatar/handlers.go`        -> `AvatarState`, `ExpressionSetRef`
+ *     (+ `management/routes_avatar_state.go` for the REST snapshot)
+ *   - `database/models/avatar.go` -> `CharacterAppearanceSync`
+ *   - `modules/cognition.go`      -> `TYPING_INDICATOR` payload
+ *
+ * Stance: additive `omitempty` fields are optional here; fields without
+ * `omitempty` are required. Unknown extra fields on the wire are tolerated
+ * (they are simply not read) so the engine can extend payloads without
+ * breaking a shipped stage bundle.
+ *
+ * Direction is documented per event: `in` = engine -> stage, `out` = stage/host
+ * -> engine (the register handshake). The stage never invents engine events.
+ */
+
+/** Bridge protocol version carried by every bridge envelope (`{v: 1}`). */
+export const BRIDGE_ENVELOPE_VERSION = 1 as const;
+
+/**
+ * Engine event type strings, copied verbatim from `events/events.go`.
+ *
+ * | Go constant                                   | wire string                        |
+ * | --------------------------------------------- | ---------------------------------- |
+ * | `EVENT_TYPE_AI_EXPRESSION_UPDATE`             | `AI_EXPRESSION_UPDATE`             |
+ * | `EVENT_TYPE_APPEARANCE_UPDATE`                | `APPEARANCE_UPDATE`                |
+ * | `EVENT_TYPE_EXPRESSION_SET`                   | `EXPRESSION_SET`                   |
+ * | `EVENT_TYPE_ENTITY_UTTERANCE`                 | `ENTITY_UTTERANCE`                 |
+ * | `EVENT_TYPE_ENTITY_UTTERANCE_EDIT`            | `ENTITY_UTTERANCE_EDIT`            |
+ * | `EVENT_TYPE_STT_SPEECH_STARTED`               | `STT_SPEECH_STARTED`               |
+ * | `EVENT_TYPE_STT_SPEECH_STOPPED`               | `STT_SPEECH_STOPPED`               |
+ * | `EVENT_TYPE_STT_START_LISTEN`                 | `STT_START_LISTEN`                 |
+ * | `EVENT_TYPE_STT_STOP_LISTEN`                  | `STT_STOP_LISTEN`                  |
+ * | `EVENT_TYPE_TYPING_INDICATOR`                 | `TYPING_INDICATOR`                 |
+ * | `EVENT_TYPE_AVATAR_V1_REQUEST_CAPABILITIES`   | `AVATAR_V1_REQUEST_CAPABILITIES`   |
+ * | `EVENT_TYPE_AVATAR_V1_REGISTER_EXPRESSIONS`   | `AVATAR_V1_REGISTER_EXPRESSIONS`   |
+ * | `EVENT_TYPE_AVATAR_V1_REGISTER_STANCES`       | `AVATAR_V1_REGISTER_STANCES`       |
+ * | `EVENT_TYPE_AVATAR_V1_PRESENCE_REJECTED`      | `AVATAR_V1_PRESENCE_REJECTED`      |
+ */
+export const ENGINE_EVENT_TYPE = {
+  AI_EXPRESSION_UPDATE: "AI_EXPRESSION_UPDATE",
+  APPEARANCE_UPDATE: "APPEARANCE_UPDATE",
+  EXPRESSION_SET: "EXPRESSION_SET",
+  ENTITY_UTTERANCE: "ENTITY_UTTERANCE",
+  ENTITY_UTTERANCE_EDIT: "ENTITY_UTTERANCE_EDIT",
+  STT_SPEECH_STARTED: "STT_SPEECH_STARTED",
+  STT_SPEECH_STOPPED: "STT_SPEECH_STOPPED",
+  STT_START_LISTEN: "STT_START_LISTEN",
+  STT_STOP_LISTEN: "STT_STOP_LISTEN",
+  TYPING_INDICATOR: "TYPING_INDICATOR",
+  AVATAR_V1_REQUEST_CAPABILITIES: "AVATAR_V1_REQUEST_CAPABILITIES",
+  AVATAR_V1_REGISTER_EXPRESSIONS: "AVATAR_V1_REGISTER_EXPRESSIONS",
+  AVATAR_V1_REGISTER_STANCES: "AVATAR_V1_REGISTER_STANCES",
+  AVATAR_V1_PRESENCE_REJECTED: "AVATAR_V1_PRESENCE_REJECTED",
+} as const;
+
+export type EngineEventType = (typeof ENGINE_EVENT_TYPE)[keyof typeof ENGINE_EVENT_TYPE];
+
+/**
+ * Stage-local event types (host -> stage, and the snapshot replay seed).
+ * These never travel to the engine; they only cross the RN <-> WebView bridge.
+ */
+export const STAGE_LOCAL_EVENT_TYPE = {
+  /** Replay seed: the `avatar/state` snapshot from the engine REST surface. */
+  SNAPSHOT: "stage/snapshot",
+  /** Host lip-sync path: one canonical viseme + amplitude for this frame. */
+  HOST_VISEME: "host/viseme",
+  /** Host audio playback lifecycle (playback start/end of the TTS utterance). */
+  HOST_PLAYBACK: "host/playback",
+} as const;
+
+export type StageLocalEventType =
+  (typeof STAGE_LOCAL_EVENT_TYPE)[keyof typeof STAGE_LOCAL_EVENT_TYPE];
+
+// ---------------------------------------------------------------------------
+// Payloads mirrored from Go
+// ---------------------------------------------------------------------------
+
+/** `cognition.ActiveDyad` (one active Plutchik dyad). */
+export interface ActiveDyad {
+  keyword: string;
+  /** `"primary"` or `"secondary"`. */
+  type: string;
+  source_emotions: string[];
+  source_intensities: number[];
+  combined_intensity: number;
+  description: string;
+}
+
+/** `cognition.TopEmotionEntry` (one of the top-3 Ekman8 emotions). */
+export interface TopEmotionEntry {
+  emotion: string;
+  intensity: number;
+  label: string;
+}
+
+/**
+ * `cognition.CharacterExpression` — the `AI_EXPRESSION_UPDATE` payload
+ * (`modules/cognition/base.go`). Attribution (`entity_id`, `message_id`) is
+ * additive; `message_id` is empty for turns where the entity did not speak.
+ */
+export interface CharacterExpressionPayload {
+  // Legacy, always populated pair.
+  emotional_state: string;
+  facial_expression: string;
+  // Avatar expression-registry selection (phase 1-4).
+  /** Validated against the presence's EFFECTIVE set; unknown resolves to `neutral`. */
+  expression_key?: string;
+  /** `"character"` or `"plugin:{pluginID}"`. */
+  expression_set?: string;
+  /** Optional stance-registry key; empty = no stance. */
+  stance_key?: string;
+  /** `"turn"` for the per-turn classifier, `"idle"` for a registry when-rule. */
+  source?: string;
+  // Ekman8 telemetry (populated when the emotion engine is available).
+  dominant_emotion?: string;
+  dominant_intensity?: number;
+  intensity_label?: string;
+  emotion_intensities?: Record<string, number>;
+  emotion_baselines?: Record<string, number>;
+  active_dyads?: ActiveDyad[];
+  top_emotions?: TopEmotionEntry[];
+  // Attribution.
+  entity_id?: string;
+  message_id?: string;
+}
+
+/** Preview media a reveal may carry (`8-2` payload sketch). */
+export interface AppearancePreview {
+  /** Dependency-free poster/thumbnail URL. */
+  poster_url?: string;
+  /** Imagination-module generated image reference. */
+  generated_image_ref?: string;
+}
+
+/**
+ * `APPEARANCE_UPDATE` payload — payload sibling of `AI_EXPRESSION_UPDATE`
+ * (`avatar feature phase 1-4` defines the type, phase 8 emits it).
+ */
+export interface AppearanceUpdatePayload {
+  entity_id: string;
+  appearance_id: string;
+  binding_id?: string;
+  preview?: AppearancePreview;
+  /** `"reveal"` for the cognition-mediated reveal flow. */
+  reason?: string;
+}
+
+/** `avatar.EffectiveSetEntry` — one entry of the effective vocabulary. */
+export interface EffectiveSetEntry {
+  key: string;
+  description?: string;
+  /** `"core"`, `"custom"` or `"plugin"`. */
+  source?: string;
+  plugin_id?: string;
+}
+
+/** `avatar/handlers.go` `expressionSetPayload.effective_set`. */
+export interface EffectiveSet {
+  expressions: EffectiveSetEntry[];
+  stances: EffectiveSetEntry[];
+}
+
+/**
+ * `EXPRESSION_SET` preload payload — the effective expression/stance set for
+ * one presence (the engine's answer to a register event; REST fallback is
+ * `GET /api/avatar/entities/:id/expression-set`).
+ */
+export interface ExpressionSetPayload {
+  plugin_id: string;
+  effective_set: EffectiveSet;
+  /** `merge_note` is a Go slice without `omitempty`, so `null` is possible. */
+  merge_note: string[] | null;
+}
+
+/**
+ * `events.Utterance` — the `ENTITY_UTTERANCE` / `ENTITY_UTTERANCE_EDIT`
+ * payload. Only the fields the stage reads are typed strictly; the rest are
+ * carried through so hosts can forward the raw payload without loss.
+ *
+ * `type`, `content`, `audio`, `audio_file` and `audio_type` have no
+ * `omitempty` in Go and are therefore required.
+ */
+export interface UtterancePayload {
+  message_id?: string;
+  entity_id?: string;
+  type: string;
+  content: string;
+  audio: string;
+  audio_file: string;
+  audio_type: string;
+  audio_duration?: number;
+  image_data?: string;
+  image_mime_type?: string;
+  image_interpretation?: string;
+  image_ingested?: boolean;
+  message_type?: string;
+  is_recon_followup?: boolean;
+  is_edited?: boolean;
+  edit_of_message_id?: string;
+}
+
+/** `TYPING_INDICATOR` payload (`modules/cognition.go` `sendIndicatorEvent`). */
+export interface TypingIndicatorPayload {
+  entity_id: string;
+  is_typing: boolean;
+}
+
+/** `AVATAR_V1_REQUEST_CAPABILITIES` payload (`avatar/handlers.go`). */
+export interface RequestCapabilitiesPayload {
+  entity_id: string;
+}
+
+/** `AVATAR_V1_PRESENCE_REJECTED` payload (`avatar/handlers.go` `claimPresence`). */
+export interface PresenceRejectedPayload {
+  entity_id: string;
+  plugin_id: string;
+  reason: string;
+}
+
+/** One entry of an outbound register payload (`avatar.RegisterEntry`). */
+export interface RegisterEntryPayload {
+  key: string;
+  description?: string;
+}
+
+/**
+ * Outbound `AVATAR_V1_REGISTER_EXPRESSIONS` / `..._REGISTER_STANCES` payload
+ * (`avatar/handlers.go` `registerPayload`). Plugins register on connect; the
+ * engine answers with `EXPRESSION_SET`.
+ */
+export interface RegisterPayload {
+  plugin_id: string;
+  entries: RegisterEntryPayload[];
+}
+
+/** `database/models.CharacterAppearanceSync` — the appearance binding wire twin. */
+export interface CharacterAppearanceSync {
+  id: string;
+  character_profile_id: string;
+  library_item_id: string;
+  label: string;
+  gating_text: string;
+  visibility: string;
+  /** JSON-encoded string array (e.g. `'["neutral","joy"]'`). */
+  expression_keys_json: string;
+  /** JSON-encoded string array. */
+  stance_keys_json: string;
+  /** `0`/`1` — the wire pins the JSON-number convention. */
+  is_active: number;
+  sort_order: number;
+  created_at: string;
+  updated_at: string;
+  deleted_at: string | null;
+}
+
+/** `avatar.PresenceSummary` — one registered presence inside `ExpressionSetRef`. */
+export interface PresenceSummary {
+  plugin_id: string;
+  expressions: number;
+  stances: number;
+}
+
+/** `avatar.ExpressionSetRef` — the vocabulary the snapshot expression was validated against. */
+export interface ExpressionSetRef {
+  set: string;
+  plugin_id?: string;
+  registry: boolean;
+  presences: PresenceSummary[];
+}
+
+/**
+ * `GET /api/avatar/entities/:id/state` — the stage snapshot / replay source
+ * (`management/routes_avatar_state.go` `avatarStateResponse`).
+ */
+export interface AvatarStateSnapshot {
+  entity_id: string;
+  /** `null` = no turn/idle selection yet; the stage defaults to `neutral`. */
+  current_expression: CharacterExpressionPayload | null;
+  active_appearance: CharacterAppearanceSync | null;
+  available_appearances: CharacterAppearanceSync[];
+  expression_set_ref: ExpressionSetRef;
+}
+
+// ---------------------------------------------------------------------------
+// Discriminated event union
+// ---------------------------------------------------------------------------
+
+/**
+ * `t` is the optional host-clock timestamp (ms) the host attaches when it
+ * forwards an event. It is the only time source the reducer uses, which keeps
+ * the reducer pure and replay-deterministic.
+ */
+export interface StageEventBase {
+  t?: number;
+}
+
+/** `AI_EXPRESSION_UPDATE` (in). */
+export interface AiExpressionUpdateEvent extends StageEventBase {
+  type: "AI_EXPRESSION_UPDATE";
+  payload: CharacterExpressionPayload;
+}
+
+/** `APPEARANCE_UPDATE` (in) — an appearance hot-swap / reveal. */
+export interface AppearanceUpdateEvent extends StageEventBase {
+  type: "APPEARANCE_UPDATE";
+  payload: AppearanceUpdatePayload;
+}
+
+/** `EXPRESSION_SET` (in) — the effective vocabulary preload for this presence. */
+export interface ExpressionSetEvent extends StageEventBase {
+  type: "EXPRESSION_SET";
+  payload: ExpressionSetPayload;
+}
+
+/** `ENTITY_UTTERANCE` (in) — self utterances open the speaking window. */
+export interface EntityUtteranceEvent extends StageEventBase {
+  type: "ENTITY_UTTERANCE";
+  payload: UtterancePayload;
+}
+
+/** `ENTITY_UTTERANCE_EDIT` (in) — a recon edit; same payload shape. */
+export interface EntityUtteranceEditEvent extends StageEventBase {
+  type: "ENTITY_UTTERANCE_EDIT";
+  payload: UtterancePayload;
+}
+
+/**
+ * `STT_SPEECH_STARTED` / `STT_SPEECH_STOPPED` (VAD, empty payload) and
+ * `STT_START_LISTEN` / `STT_STOP_LISTEN` (mic recording lifecycle). Both pairs
+ * drive `listening`.
+ */
+export interface SttSpeechEvent extends StageEventBase {
+  type: "STT_SPEECH_STARTED" | "STT_SPEECH_STOPPED" | "STT_START_LISTEN" | "STT_STOP_LISTEN";
+  payload?: Record<string, never> | null;
+}
+
+/** `TYPING_INDICATOR` (in) — drives `thinking`. */
+export interface TypingIndicatorEvent extends StageEventBase {
+  type: "TYPING_INDICATOR";
+  payload: TypingIndicatorPayload;
+}
+
+/** `AVATAR_V1_REQUEST_CAPABILITIES` (in) — the stage should answer with a register event. */
+export interface AvatarRequestCapabilitiesEvent extends StageEventBase {
+  type: "AVATAR_V1_REQUEST_CAPABILITIES";
+  payload: RequestCapabilitiesPayload;
+}
+
+/** `AVATAR_V1_REGISTER_EXPRESSIONS` / `..._REGISTER_STANCES` (out). */
+export interface AvatarRegisterEvent extends StageEventBase {
+  type: "AVATAR_V1_REGISTER_EXPRESSIONS" | "AVATAR_V1_REGISTER_STANCES";
+  payload: RegisterPayload;
+}
+
+/** `AVATAR_V1_PRESENCE_REJECTED` (in) — a newer session claimed this plugin ID. */
+export interface AvatarPresenceRejectedEvent extends StageEventBase {
+  type: "AVATAR_V1_PRESENCE_REJECTED";
+  payload: PresenceRejectedPayload;
+}
+
+/** `stage/snapshot` (host) — replay seed for a re-created stage. */
+export interface SnapshotEvent extends StageEventBase {
+  type: "stage/snapshot";
+  payload: AvatarStateSnapshot;
+}
+
+/**
+ * `host/viseme` (host) — one canonical viseme + amplitude from the host
+ * lip-sync path (RMS analysis in 4-3/5-3). `viseme: null` means silence.
+ */
+export interface HostVisemeEvent extends StageEventBase {
+  type: "host/viseme";
+  payload: {
+    viseme: string | null;
+    amplitude?: number;
+  };
+}
+
+/** `host/playback` (host) — TTS audio playback started/ended. */
+export interface HostPlaybackEvent extends StageEventBase {
+  type: "host/playback";
+  payload: {
+    active: boolean;
+    /** Optional media duration (ms) to bound the speaking window. */
+    duration_ms?: number;
+  };
+}
+
+/** Every event the stage reducer consumes or the stage emits toward the engine. */
+export type StageEvent =
+  | AiExpressionUpdateEvent
+  | AppearanceUpdateEvent
+  | ExpressionSetEvent
+  | EntityUtteranceEvent
+  | EntityUtteranceEditEvent
+  | SttSpeechEvent
+  | TypingIndicatorEvent
+  | AvatarRequestCapabilitiesEvent
+  | AvatarRegisterEvent
+  | AvatarPresenceRejectedEvent
+  | SnapshotEvent
+  | HostVisemeEvent
+  | HostPlaybackEvent;
+
+export type StageEventType = StageEvent["type"];
+
+/** All event type strings the stage understands (engine + stage-local). */
+export const STAGE_EVENT_TYPES: readonly StageEventType[] = [
+  ENGINE_EVENT_TYPE.AI_EXPRESSION_UPDATE,
+  ENGINE_EVENT_TYPE.APPEARANCE_UPDATE,
+  ENGINE_EVENT_TYPE.EXPRESSION_SET,
+  ENGINE_EVENT_TYPE.ENTITY_UTTERANCE,
+  ENGINE_EVENT_TYPE.ENTITY_UTTERANCE_EDIT,
+  ENGINE_EVENT_TYPE.STT_SPEECH_STARTED,
+  ENGINE_EVENT_TYPE.STT_SPEECH_STOPPED,
+  ENGINE_EVENT_TYPE.STT_START_LISTEN,
+  ENGINE_EVENT_TYPE.STT_STOP_LISTEN,
+  ENGINE_EVENT_TYPE.TYPING_INDICATOR,
+  ENGINE_EVENT_TYPE.AVATAR_V1_REQUEST_CAPABILITIES,
+  ENGINE_EVENT_TYPE.AVATAR_V1_REGISTER_EXPRESSIONS,
+  ENGINE_EVENT_TYPE.AVATAR_V1_REGISTER_STANCES,
+  ENGINE_EVENT_TYPE.AVATAR_V1_PRESENCE_REJECTED,
+  STAGE_LOCAL_EVENT_TYPE.SNAPSHOT,
+  STAGE_LOCAL_EVENT_TYPE.HOST_VISEME,
+  STAGE_LOCAL_EVENT_TYPE.HOST_PLAYBACK,
+];
+
+/** Narrowing helper: is this string one of the stage's event types? */
+export function isStageEventType(value: unknown): value is StageEventType {
+  return typeof value === "string" && (STAGE_EVENT_TYPES as readonly string[]).includes(value);
+}
+
+/**
+ * Runtime guard for a raw engine event forwarded by a host. It only validates
+ * the discriminator and the presence of a payload object; payload internals are
+ * trusted (the engine owns them) and missing optional fields degrade.
+ */
+export function isStageEvent(value: unknown): value is StageEvent {
+  if (typeof value !== "object" || value === null) return false;
+  const candidate = value as { type?: unknown; payload?: unknown };
+  if (!isStageEventType(candidate.type)) return false;
+  const payload = candidate.payload;
+  if (candidate.type === STAGE_LOCAL_EVENT_TYPE.HOST_PLAYBACK) {
+    return typeof payload === "object" && payload !== null;
+  }
+  return typeof payload === "object" && payload !== null;
+}
+
+/**
+ * Wrap a raw engine payload + event type into a `StageEvent` without losing
+ * fields. Returns `null` for event types the stage does not consume so hosts can
+ * keep their default logging for everything else.
+ */
+export function fromEngineEvent(
+  type: string,
+  payload: unknown,
+  t?: number,
+): StageEvent | null {
+  if (!isStageEventType(type)) return null;
+  const event = {
+    type,
+    payload: (payload ?? {}) as StageEvent["payload"],
+  } as StageEvent;
+  if (t !== undefined) {
+    return { ...event, t };
+  }
+  return event;
+}

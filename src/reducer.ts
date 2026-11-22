@@ -1,0 +1,622 @@
+/**
+ * Pure event reducer: `(state, event) => state`.
+ *
+ * Design rules (from the phase 2-1 spec):
+ *   - No host APIs, no clock, no randomness. The only time source is the
+ *     optional `t` on the event (host-clock ms), so replaying the same event
+ *     stream always converges to the same state.
+ *   - Unknown expression keys never crash: they degrade to `neutral` and push a
+ *     warning. Warnings are deduplicated by (code, detail) so re-applying an
+ *     event is idempotent.
+ *   - Snapshot replay on stage re-creation converges: applying the snapshot
+ *     twice, or the snapshot followed by the live stream twice, yields the same
+ *     state (tested in `test/replay.test.ts`).
+ *   - Foreign-entity events (the engine broadcasts expression updates to every
+ *     session of an entity's owner) are ignored with a one-time warning.
+ */
+
+import {
+  STAGE_LOCAL_EVENT_TYPE,
+  type AvatarStateSnapshot,
+  type CharacterAppearanceSync,
+  type CharacterExpressionPayload,
+  type EffectiveSetEntry,
+  type ExpressionSetPayload,
+  type StageEvent,
+  type UtterancePayload,
+} from "./events.js";
+import { normalizeViseme, type Viseme } from "./viseme.js";
+
+/** `neutral` is the only key every appearance must implement (decision #4). */
+export const NEUTRAL_EXPRESSION_KEY = "neutral";
+
+/** Warning codes surfaced through `state.warnings` (the host may log them). */
+export type StageWarningCode =
+  | "unknown_expression_key"
+  | "unknown_stance_key"
+  | "malformed_expression_keys"
+  | "malformed_stance_keys"
+  | "foreign_entity"
+  | "invalid_amplitude"
+  | "unknown_viseme"
+  | "unhandled_event";
+
+/** One warning. `count` is intentionally absent: dedupe keeps replay idempotent. */
+export interface StageWarning {
+  code: StageWarningCode;
+  /** The offending value, or `null` when there is nothing useful to report. */
+  detail: string | null;
+  /** Host-clock ms of the event that raised it (null when the event had no `t`). */
+  at: number | null;
+}
+
+/** The expression half of the state. */
+export interface StageExpressionState {
+  /** Active expression key. Always a non-empty string; defaults to `neutral`. */
+  key: string;
+  /** The vocabulary the key was validated against (`"character"` / `"plugin:{id}"`). */
+  set: string | null;
+  /** `"turn"` | `"idle"` | null when the engine did not attribute the selection. */
+  source: string | null;
+  /** Attribution pass-through (empty when the engine omitted it). */
+  entityId: string | null;
+  messageId: string | null;
+}
+
+/** The speaking half of the state (visemes come from the host lip-sync path). */
+export interface StageSpeakingState {
+  active: boolean;
+  /** 0..1, clamped. */
+  amplitude: number;
+  viseme: Viseme | null;
+  /** Host-clock ms when the current speaking window was opened. */
+  startedAt: number | null;
+  /**
+   * Host-clock ms after which the window is stale (derived from the utterance's
+   * `audio_duration`). The stage closes the window itself when the tick passes
+   * it, so a lost playback-end message cannot leave the mouth open.
+   */
+  until: number | null;
+}
+
+/** The appearance half of the state, projected from an appearance binding. */
+export interface StageAppearanceState {
+  /** Appearance binding id (`CharacterAppearanceSync.id`). */
+  bindingId: string;
+  libraryItemId: string;
+  label: string;
+  visibility: string;
+  /** Parsed `expression_keys_json` (empty when absent/malformed). */
+  expressionKeys: string[];
+  /** Parsed `stance_keys_json` (empty when absent/malformed). */
+  stanceKeys: string[];
+  /** Last `APPEARANCE_UPDATE` preview, if the update carried one. */
+  preview: { posterUrl: string | null; generatedImageRef: string | null } | null;
+  /** `"reveal"` when the last update came from the reveal flow. */
+  reason: string | null;
+}
+
+/** Effective vocabulary learned from `EXPRESSION_SET` / the snapshot ref. */
+export interface StageVocabulary {
+  set: string;
+  pluginId: string | null;
+  expressions: string[];
+  stances: string[];
+  /** Merge notes from the engine (informational). */
+  mergeNote: string[];
+}
+
+/** The single state the stage renders. */
+export interface AvatarStageState {
+  /** Entity this stage belongs to (set by the snapshot). */
+  entityId: string | null;
+  expression: StageExpressionState;
+  stance: string | null;
+  appearance: StageAppearanceState | null;
+  speaking: StageSpeakingState;
+  listening: boolean;
+  thinking: boolean;
+  /** Host-clock ms of the last applied event (null before the first one). */
+  lastEventAt: number | null;
+  /** Deduplicated warnings; the host may log or display them. */
+  warnings: StageWarning[];
+  /** Effective vocabulary, when known. Drives unknown-key degradation. */
+  vocabulary: StageVocabulary | null;
+}
+
+/** State shape alias used by the spec (`{expression, stance, appearance, ...}`). */
+export type StageState = AvatarStageState;
+
+/** Options for `createInitialState`. */
+export interface InitialStateOptions {
+  entityId?: string | null;
+  /** Seed the vocabulary without an `EXPRESSION_SET` event (e.g. REST fallback). */
+  vocabulary?: StageVocabulary | null;
+}
+
+/** A fresh idle state: neutral face, no appearance, not speaking. */
+export function createInitialState(options: InitialStateOptions = {}): AvatarStageState {
+  return {
+    entityId: options.entityId ?? null,
+    expression: {
+      key: NEUTRAL_EXPRESSION_KEY,
+      set: null,
+      source: null,
+      entityId: null,
+      messageId: null,
+    },
+    stance: null,
+    appearance: null,
+    speaking: { active: false, amplitude: 0, viseme: null, startedAt: null, until: null },
+    listening: false,
+    thinking: false,
+    lastEventAt: null,
+    warnings: [],
+    vocabulary: options.vocabulary ?? null,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+
+function clampAmplitude(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  if (value < 0) return 0;
+  if (value > 1) return 1;
+  return value;
+}
+
+function addWarning(
+  list: readonly StageWarning[],
+  code: StageWarningCode,
+  detail: string | null,
+  at: number | null,
+): StageWarning[] {
+  if (list.some((warning) => warning.code === code && warning.detail === detail)) {
+    return list as StageWarning[];
+  }
+  return [...list, { code, detail, at }];
+}
+
+function keysOf(entries: readonly EffectiveSetEntry[] | undefined | null): string[] {
+  if (!Array.isArray(entries)) return [];
+  const keys: string[] = [];
+  for (const entry of entries) {
+    if (entry && typeof entry.key === "string" && entry.key !== "") keys.push(entry.key);
+  }
+  return keys;
+}
+
+/** Parse a JSON string array field (`expression_keys_json`), tolerating junk. */
+export function parseKeyList(raw: string | null | undefined): string[] | null {
+  if (typeof raw !== "string" || raw.trim() === "") return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return null;
+    return parsed.filter((item): item is string => typeof item === "string");
+  } catch {
+    return null;
+  }
+}
+
+function vocabularyFromExpressionSet(payload: ExpressionSetPayload): StageVocabulary {
+  const expressions = keysOf(payload.effective_set?.expressions);
+  const stances = keysOf(payload.effective_set?.stances);
+  return {
+    set: payload.plugin_id ? `plugin:${payload.plugin_id}` : "character",
+    pluginId: payload.plugin_id ?? null,
+    expressions,
+    stances,
+    mergeNote: Array.isArray(payload.merge_note) ? payload.merge_note : [],
+  };
+}
+
+/**
+ * `EXPRESSION_SET` only advertises the presence's set; the snapshot ref tells us
+ * which stamp the engine used. Keep the engine's own stamp when it is available.
+ */
+function applyVocabularyStamp(
+  vocabulary: StageVocabulary,
+  ref: AvatarStateSnapshot["expression_set_ref"] | undefined,
+): StageVocabulary {
+  if (!ref || typeof ref.set !== "string" || ref.set === "") return vocabulary;
+  return { ...vocabulary, set: ref.set };
+}
+
+/**
+ * Resolve the expression key against the known vocabulary.
+ *
+ * - Empty key: the engine did not select anything (legacy event / no turn). The
+ *   face holds its last key — decision #4: "the stage holds the last key between
+ *   events".
+ * - No vocabulary known: accept the key (nothing to validate against).
+ * - Key not in the effective set: degrade to `neutral` + warning.
+ */
+function resolveExpressionKey(
+  key: string,
+  vocabulary: StageVocabulary | null,
+): { key: string; warning: StageWarningCode | null } {
+  if (key === "") return { key: "", warning: null };
+  if (!vocabulary || vocabulary.expressions.length === 0) return { key, warning: null };
+  if (vocabulary.expressions.includes(key)) return { key, warning: null };
+  return { key: NEUTRAL_EXPRESSION_KEY, warning: "unknown_expression_key" };
+}
+
+function resolveStanceKey(
+  key: string,
+  vocabulary: StageVocabulary | null,
+): { key: string | null; warning: StageWarningCode | null } {
+  if (key === "") return { key: null, warning: null };
+  if (!vocabulary || vocabulary.stances.length === 0) return { key, warning: null };
+  if (vocabulary.stances.includes(key)) return { key, warning: null };
+  return { key: null, warning: "unknown_stance_key" };
+}
+
+function appearanceFromBinding(
+  binding: CharacterAppearanceSync,
+  warnings: StageWarning[],
+  at: number | null,
+): { appearance: StageAppearanceState | null; warnings: StageWarning[] } {
+  if (!binding || typeof binding.id !== "string") {
+    return { appearance: null, warnings };
+  }
+  const expressionKeys = parseKeyList(binding.expression_keys_json);
+  const stanceKeys = parseKeyList(binding.stance_keys_json);
+  if (expressionKeys === null) {
+    warnings = addWarning(warnings, "malformed_expression_keys", binding.id, at);
+  }
+  if (stanceKeys === null) {
+    warnings = addWarning(warnings, "malformed_stance_keys", binding.id, at);
+  }
+  return {
+    appearance: {
+      bindingId: binding.id,
+      libraryItemId: binding.library_item_id ?? "",
+      label: binding.label ?? "",
+      visibility: binding.visibility ?? "",
+      expressionKeys: expressionKeys ?? [],
+      stanceKeys: stanceKeys ?? [],
+      preview: null,
+      reason: null,
+    },
+    warnings,
+  };
+}
+
+function isPerceptionUtterance(payload: UtterancePayload | undefined): boolean {
+  return payload?.type === "UTTERANCE_PERCEPTION";
+}
+
+/** Speaking window length from an utterance payload, in ms (0 = unknown). */
+function speakingDurationMs(payload: UtterancePayload | undefined): number {
+  const seconds = payload?.audio_duration;
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0) return 0;
+  return Math.round(seconds * 1000);
+}
+
+// ---------------------------------------------------------------------------
+// reducer
+// ---------------------------------------------------------------------------
+
+/**
+ * Apply one event. Pure: the input state is never mutated, the returned state
+ * may share untouched sub-objects.
+ */
+export function reduce(state: AvatarStageState, event: StageEvent): AvatarStageState {
+  const at = event.t ?? state.lastEventAt;
+
+  switch (event.type) {
+    case "AI_EXPRESSION_UPDATE": {
+      const payload: CharacterExpressionPayload = event.payload ?? {};
+      if (!acceptsEntity(state, payload.entity_id)) {
+        return warn(state, "foreign_entity", payload.entity_id ?? null, at);
+      }
+
+      const requestedKey = typeof payload.expression_key === "string" ? payload.expression_key : "";
+      const resolved = resolveExpressionKey(requestedKey, state.vocabulary);
+      const stance = resolveStanceKey(
+        typeof payload.stance_key === "string" ? payload.stance_key : "",
+        state.vocabulary,
+      );
+
+      let warnings = state.warnings;
+      if (resolved.warning) {
+        warnings = addWarning(warnings, resolved.warning, requestedKey, at);
+      }
+      if (stance.warning) {
+        warnings = addWarning(warnings, stance.warning, payload.stance_key ?? null, at);
+      }
+
+      const expression = {
+        key: resolved.key === "" ? state.expression.key : resolved.key,
+        set: typeof payload.expression_set === "string" && payload.expression_set !== ""
+          ? payload.expression_set
+          : state.expression.set,
+        source: typeof payload.source === "string" && payload.source !== ""
+          ? payload.source
+          : state.expression.source,
+        entityId: typeof payload.entity_id === "string" && payload.entity_id !== ""
+          ? payload.entity_id
+          : state.expression.entityId,
+        messageId: typeof payload.message_id === "string" && payload.message_id !== ""
+          ? payload.message_id
+          : state.expression.messageId,
+      };
+
+      // Stance: an omitted stance_key leaves the stance alone; an explicit empty
+      // string clears it (the engine always populates it, so this only matters
+      // for hand-built payloads).
+      const nextStance = typeof payload.stance_key === "string"
+        ? stance.key
+        : state.stance;
+
+      return {
+        ...state,
+        expression,
+        stance: nextStance,
+        lastEventAt: at,
+        warnings,
+      };
+    }
+
+    case "APPEARANCE_UPDATE": {
+      const payload = event.payload;
+      if (!acceptsEntity(state, payload?.entity_id)) {
+        return warn(state, "foreign_entity", payload?.entity_id ?? null, at);
+      }
+      const appearanceId = payload?.appearance_id;
+      if (typeof appearanceId !== "string" || appearanceId === "") {
+        return warn(state, "unhandled_event", "APPEARANCE_UPDATE without appearance_id", at);
+      }
+      const preview = payload.preview
+        ? {
+            posterUrl: payload.preview.poster_url ?? null,
+            generatedImageRef: payload.preview.generated_image_ref ?? null,
+          }
+        : null;
+      const next: StageAppearanceState = {
+        bindingId: payload.binding_id ?? appearanceId,
+        libraryItemId: appearanceId,
+        label: state.appearance?.label ?? "",
+        visibility: state.appearance?.visibility ?? "",
+        expressionKeys: state.appearance?.expressionKeys ?? [],
+        stanceKeys: state.appearance?.stanceKeys ?? [],
+        preview,
+        reason: payload.reason ?? null,
+      };
+      return { ...state, appearance: next, lastEventAt: at };
+    }
+
+    case "EXPRESSION_SET": {
+      const vocabulary = applyVocabularyStamp(
+        vocabularyFromExpressionSet(event.payload),
+        undefined,
+      );
+      return { ...state, vocabulary, lastEventAt: at };
+    }
+
+    case "ENTITY_UTTERANCE":
+    case "ENTITY_UTTERANCE_EDIT": {
+      const payload = event.payload;
+      if (!payload) return { ...state, lastEventAt: at };
+      if (isPerceptionUtterance(payload)) return { ...state, lastEventAt: at };
+      if (!isSelfUtterance(state, payload.entity_id)) return { ...state, lastEventAt: at };
+
+      const durationMs = speakingDurationMs(payload);
+      const until = durationMs > 0 && at !== null ? at + durationMs : state.speaking.until;
+      return {
+        ...state,
+        speaking: {
+          active: true,
+          amplitude: state.speaking.amplitude,
+          viseme: state.speaking.viseme,
+          startedAt: at,
+          until,
+        },
+        lastEventAt: at,
+      };
+    }
+
+    case "STT_SPEECH_STARTED":
+    case "STT_START_LISTEN":
+      return { ...state, listening: true, lastEventAt: at };
+
+    case "STT_SPEECH_STOPPED":
+    case "STT_STOP_LISTEN":
+      return { ...state, listening: false, lastEventAt: at };
+
+    case "TYPING_INDICATOR": {
+      const payload = event.payload;
+      if (!acceptsEntity(state, payload?.entity_id)) {
+        return warn(state, "foreign_entity", payload?.entity_id ?? null, at);
+      }
+      return { ...state, thinking: payload?.is_typing === true, lastEventAt: at };
+    }
+
+    case "AVATAR_V1_REQUEST_CAPABILITIES": {
+      if (!acceptsEntity(state, event.payload?.entity_id)) {
+        return warn(state, "foreign_entity", event.payload?.entity_id ?? null, at);
+      }
+      return { ...state, lastEventAt: at };
+    }
+
+    case "AVATAR_V1_PRESENCE_REJECTED": {
+      if (!acceptsEntity(state, event.payload?.entity_id)) {
+        return warn(state, "foreign_entity", event.payload?.entity_id ?? null, at);
+      }
+      return { ...state, lastEventAt: at };
+    }
+
+    case "AVATAR_V1_REGISTER_EXPRESSIONS":
+    case "AVATAR_V1_REGISTER_STANCES":
+      // Outbound registration: state-neutral, kept in the union for the stage's
+      // `dispatch` path so hosts can route it through the same channel.
+      return { ...state, lastEventAt: at };
+
+    case STAGE_LOCAL_EVENT_TYPE.SNAPSHOT:
+      return applySnapshot(state, event.payload, at);
+
+    case STAGE_LOCAL_EVENT_TYPE.HOST_VISEME: {
+      const payload = event.payload;
+      const viseme = payload?.viseme == null ? null : normalizeViseme(payload.viseme);
+      let warnings = state.warnings;
+      if (payload?.viseme != null && viseme === null) {
+        warnings = addWarning(warnings, "unknown_viseme", String(payload.viseme), at);
+      }
+      let amplitude = state.speaking.amplitude;
+      if (payload?.amplitude !== undefined) {
+        const clamped = clampAmplitude(payload.amplitude);
+        if (clamped === null) {
+          warnings = addWarning(warnings, "invalid_amplitude", String(payload.amplitude), at);
+        } else {
+          amplitude = clamped;
+        }
+      }
+      return {
+        ...state,
+        speaking: { ...state.speaking, viseme, amplitude },
+        lastEventAt: at,
+        warnings,
+      };
+    }
+
+    case STAGE_LOCAL_EVENT_TYPE.HOST_PLAYBACK: {
+      const active = event.payload?.active === true;
+      if (active) {
+        const durationMs = event.payload?.duration_ms;
+        const until =
+          typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs > 0 && at !== null
+            ? at + durationMs
+            : state.speaking.until;
+        return {
+          ...state,
+          speaking: { ...state.speaking, active: true, startedAt: at, until },
+          lastEventAt: at,
+        };
+      }
+      return {
+        ...state,
+        speaking: { active: false, amplitude: 0, viseme: null, startedAt: null, until: null },
+        lastEventAt: at,
+      };
+    }
+
+    default: {
+      // Exhaustiveness: a new StageEvent member must be handled above.
+      const exhaustive: never = event;
+      void exhaustive;
+      return state;
+    }
+  }
+}
+
+/** Apply a batch in order. */
+export function reduceAll(
+  state: AvatarStageState,
+  events: readonly StageEvent[],
+): AvatarStageState {
+  let next = state;
+  for (const event of events) next = reduce(next, event);
+  return next;
+}
+
+function warn(
+  state: AvatarStageState,
+  code: StageWarningCode,
+  detail: string | null,
+  at: number | null,
+): AvatarStageState {
+  return {
+    ...state,
+    lastEventAt: at,
+    warnings: addWarning(state.warnings, code, detail, at),
+  };
+}
+
+/** Entity scoping: unset state/entity accepts everything (stage not yet bound). */
+function acceptsEntity(state: AvatarStageState, entityId: string | undefined): boolean {
+  if (typeof entityId !== "string" || entityId === "") return true;
+  if (state.entityId === null || state.entityId === "") return true;
+  return state.entityId === entityId;
+}
+
+function isSelfUtterance(state: AvatarStageState, entityId: string | undefined): boolean {
+  if (typeof entityId !== "string" || entityId === "") return true;
+  if (state.entityId === null || state.entityId === "") return true;
+  return state.entityId === entityId;
+}
+
+/**
+ * Apply the `avatar/state` snapshot. Idempotent by construction: it only reads
+ * the snapshot (no accumulation), warnings dedupe, and a `null`
+ * `current_expression` leaves the neutral default in place.
+ */
+export function applySnapshot(
+  state: AvatarStageState,
+  snapshot: AvatarStateSnapshot | undefined | null,
+  at: number | null,
+): AvatarStageState {
+  if (!snapshot || typeof snapshot !== "object") {
+    return warn(state, "unhandled_event", "stage/snapshot without payload", at);
+  }
+
+  const entityId =
+    typeof snapshot.entity_id === "string" && snapshot.entity_id !== ""
+      ? snapshot.entity_id
+      : state.entityId;
+
+  let next: AvatarStageState = { ...state, entityId };
+
+  // Vocabulary: the ref names the set; EXPRESSION_SET (when it arrives) carries
+  // the keys. Only adopt the stamp here.
+  if (next.vocabulary) {
+    next = {
+      ...next,
+      vocabulary: applyVocabularyStamp(next.vocabulary, snapshot.expression_set_ref),
+    };
+  }
+
+  // Expression anchor.
+  const anchor = snapshot.current_expression;
+  if (anchor && typeof anchor === "object") {
+    const requestedKey = typeof anchor.expression_key === "string" ? anchor.expression_key : "";
+    const resolved = resolveExpressionKey(requestedKey, next.vocabulary);
+    const stance = resolveStanceKey(
+      typeof anchor.stance_key === "string" ? anchor.stance_key : "",
+      next.vocabulary,
+    );
+    let warnings = next.warnings;
+    if (resolved.warning) {
+      warnings = addWarning(warnings, resolved.warning, requestedKey, at);
+    }
+    if (stance.warning) {
+      warnings = addWarning(warnings, stance.warning, anchor.stance_key ?? null, at);
+    }
+    next = {
+      ...next,
+      warnings,
+      expression: {
+        key: resolved.key === "" ? next.expression.key : resolved.key,
+        set: anchor.expression_set ?? next.expression.set,
+        source: anchor.source ?? next.expression.source,
+        entityId: anchor.entity_id ?? next.expression.entityId,
+        messageId: anchor.message_id ?? next.expression.messageId,
+      },
+      stance: typeof anchor.stance_key === "string" ? stance.key : next.stance,
+    };
+  }
+  // `null` anchor ⇒ the host defaults to neutral: leave `state.expression` alone
+  // (a re-created stage starts neutral; a replay over a live stage keeps the
+  // face it already had, which is the convergence-safe choice).
+
+  // Active appearance.
+  if (snapshot.active_appearance === null) {
+    next = { ...next, appearance: null };
+  } else if (snapshot.active_appearance) {
+    const projected = appearanceFromBinding(snapshot.active_appearance, next.warnings, at);
+    next = { ...next, appearance: projected.appearance, warnings: projected.warnings };
+  }
+
+  return { ...next, lastEventAt: at };
+}
