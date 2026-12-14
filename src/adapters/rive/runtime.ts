@@ -22,7 +22,9 @@
  *   - `new runtime.StateMachineInstance(stateMachine, artboard)`
  *     with `inputCount()`, `input(i)`, `advance(sec)`, `delete()`
  *   - `SMIInput` with static `bool` / `number` / `trigger` type constants,
- *     `name`, `type`, `value` (get/set) and `fire()`
+ *     `name`, `type`, `value` (get/set); a trigger fires through
+ *     `asTrigger().fire()` (the `.d.ts`'s `SMIInput#fire()` is not implemented
+ *     in 2.54.0 — see `RiveInputLike.fire`)
  *   - `runtime.makeRenderer(canvas) => renderer` with `beginFrame`/`clear`,
  *     `save`, `restore`, `align(fit, alignment, frame, content)`, `flush`,
  *     `delete`
@@ -49,8 +51,17 @@ export interface RiveInputLike {
   readonly name: string;
   readonly type: number;
   value: boolean | number | undefined;
-  /** Fires a trigger input; a no-op for boolean/number inputs. */
-  fire(): void;
+  /**
+   * Fires a trigger input; a no-op for boolean/number inputs.
+   *
+   * **Optional on purpose.** `@rive-app/canvas-advanced@2.54.0` declares
+   * `fire()` on `SMIInput` in `rive_advanced.mjs.d.ts` but does not implement
+   * it: the prototype has only `type`, `name`, `asBool`, `asNumber` and
+   * `asTrigger`. The trigger pointer returned by `asTrigger()` is the object
+   * that actually carries `fire()`, so callers must go through
+   * `fireTriggerInput()` (adapter.ts) rather than calling this directly.
+   */
+  fire?(): void;
   asBool?(): RiveInputLike;
   asNumber?(): RiveInputLike;
   asTrigger?(): RiveInputLike;

@@ -33,6 +33,11 @@ export interface FakeInputSpec {
   type: "bool" | "number" | "trigger";
   /** Initial value for bool/number inputs (triggers start at `undefined`). */
   value?: boolean | number;
+  /**
+   * Omit the instance-level `fire()` to mirror `@rive-app/canvas-advanced@2.54.0`,
+   * whose `SMIInput` has no `fire` (only `asTrigger().fire()`).
+   */
+  noDirectFire?: boolean;
 }
 
 /** The recording input: every `value` write and `fire()` is kept in order. */
@@ -43,6 +48,10 @@ export class FakeInput implements RiveInputLike {
   readonly writes: Array<boolean | number | undefined> = [];
   /** How many times `fire()` was called. */
   fires = 0;
+  /** `input.fire()` — absent when `spec.noDirectFire` mimics the pinned runtime. */
+  fire?: () => void;
+  /** What `asTrigger()` returns: the object that carries `fire()` on the real runtime. */
+  private readonly triggerPointer: RiveInputLike;
   private current: boolean | number | undefined;
   private readonly timeline: FakeInputEvent[];
 
@@ -51,6 +60,29 @@ export class FakeInput implements RiveInputLike {
     this.type = FAKE_INPUT_TYPES[spec.type];
     this.current = spec.value;
     this.timeline = timeline;
+    if (!spec.noDirectFire) {
+      this.fire = () => this.recordFire();
+      this.triggerPointer = this;
+    } else {
+      // 2.54.0's shape: `SMIInput` has no `fire`, its `asTrigger()` pointer does.
+      const self = this;
+      this.triggerPointer = {
+        name: this.name,
+        type: this.type,
+        get value() {
+          return self.current;
+        },
+        set value(next: boolean | number | undefined) {
+          self.current = next;
+        },
+        fire: () => self.recordFire(),
+      };
+    }
+  }
+
+  private recordFire(): void {
+    this.fires += 1;
+    this.timeline.push({ input: this.name, action: "fire" });
   }
 
   get value(): boolean | number | undefined {
@@ -63,11 +95,6 @@ export class FakeInput implements RiveInputLike {
     this.timeline.push({ input: this.name, action: "set", value: next });
   }
 
-  fire(): void {
-    this.fires += 1;
-    this.timeline.push({ input: this.name, action: "fire" });
-  }
-
   asBool(): RiveInputLike {
     return this;
   }
@@ -77,7 +104,7 @@ export class FakeInput implements RiveInputLike {
   }
 
   asTrigger(): RiveInputLike {
-    return this;
+    return this.triggerPointer;
   }
 }
 

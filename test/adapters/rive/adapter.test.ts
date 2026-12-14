@@ -384,6 +384,78 @@ describe("activity triggers", () => {
   });
 });
 
+describe("trigger writes on the pinned runtime shape (no SMIInput#fire)", () => {
+  /**
+   * `@rive-app/canvas-advanced@2.54.0` declares `SMIInput#fire()` in its `.d.ts`
+   * but its prototype only has `type`, `name`, `asBool`, `asNumber`,
+   * `asTrigger`: the trigger pointer from `asTrigger()` is what fires. These
+   * inputs model that shape, so a regression back to `input.fire()` fails all
+   * three trigger sites.
+   */
+  const RUNTIME_SHAPE: FakeInputSpec[] = [
+    ...INPUTS.filter((spec) => spec.name !== "on_speak" && spec.name !== "on_listen"),
+    { name: "on_speak", type: "trigger", noDirectFire: true },
+    { name: "on_listen", type: "trigger", noDirectFire: true },
+    { name: "expr_trigger", type: "trigger", noDirectFire: true },
+    { name: "mouth_trigger", type: "trigger", noDirectFire: true },
+  ];
+
+  it("fires an expression-mapped trigger through asTrigger().fire()", async () => {
+    const manifest = {
+      ...MANIFEST,
+      manifest: {
+        ...AUTHORED,
+        mappings: { ...AUTHORED.mappings, flare: { input: "expr_trigger", value: true } },
+      },
+    };
+    const { adapter, session } = await mounted({
+      spec: { inputs: RUNTIME_SHAPE },
+      manifest,
+      state: stateWith({ expression: "neutral" }),
+    });
+
+    adapter.transition(stateWith({ expression: "flare" }), {
+      crossfadeMs: 300,
+      reason: "expression",
+    });
+
+    expect(input(session, "expr_trigger").fires).toBe(1);
+    expect(adapter.getDiagnostics().triggerFires).toBe(1);
+  });
+
+  it("fires a viseme-mapped trigger on the changed viseme only", async () => {
+    const manifest = {
+      ...MANIFEST,
+      manifest: { ...AUTHORED, visemes: { ...AUTHORED.visemes, E: "mouth_trigger" } },
+    };
+    const { adapter, session } = await mounted({
+      spec: { inputs: RUNTIME_SHAPE },
+      manifest,
+      state: stateWith({ expression: "neutral" }),
+    });
+
+    adapter.setSpeaking("E", 0.5);
+    expect(input(session, "mouth_trigger").fires).toBe(1);
+
+    adapter.setSpeaking("E", 0.5);
+    expect(input(session, "mouth_trigger").fires).toBe(1);
+  });
+
+  it("fires an activity trigger through asTrigger().fire() and counts it", async () => {
+    const { adapter, session } = await mounted({
+      spec: { inputs: RUNTIME_SHAPE },
+      state: stateWith({ expression: "neutral" }),
+    });
+
+    adapter.update(stateWith({ expression: "neutral", listening: true }), 16);
+    adapter.update(stateWith({ expression: "neutral", listening: true, speaking: true }), 16);
+
+    expect(input(session, "on_listen").fires).toBe(1);
+    expect(input(session, "on_speak").fires).toBe(1);
+    expect(adapter.getDiagnostics().triggerFires).toBe(2);
+  });
+});
+
 describe("fallbacks", () => {
   it("degrades a missing artboard + state machine to the first ones with a log", async () => {
     const { adapter, session, log } = await mounted({

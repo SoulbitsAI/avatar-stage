@@ -789,8 +789,7 @@ export class RiveAdapter implements StageAdapter {
     }
     const kind = this.inputKind(input);
     if (kind === "trigger") {
-      safe(() => input.fire());
-      this.triggerFires += 1;
+      if (fireTriggerInput(input)) this.triggerFires += 1;
       return;
     }
     if (kind === "bool") {
@@ -815,8 +814,7 @@ export class RiveAdapter implements StageAdapter {
     }
     const kind = this.inputKind(input);
     if (kind === "trigger") {
-      if (changedViseme) {
-        safe(() => input.fire());
+      if (changedViseme && fireTriggerInput(input)) {
         this.triggerFires += 1;
       }
       return;
@@ -885,8 +883,7 @@ export class RiveAdapter implements StageAdapter {
     }
     const kind = this.inputKind(input);
     if (kind === "trigger") {
-      if (active) {
-        safe(() => input.fire());
+      if (active && fireTriggerInput(input)) {
         this.triggerFires += 1;
       }
       return;
@@ -1016,6 +1013,31 @@ function safeCall<T>(action: () => T, fallback: T): T {
   } catch {
     return fallback;
   }
+}
+
+/**
+ * Fire a trigger input through whichever surface the runtime actually exposes.
+ *
+ * `@rive-app/canvas-advanced@2.54.0` documents `SMIInput#fire()` but does not
+ * implement it — its prototype is `{type, name, asBool, asNumber, asTrigger}`
+ * — so `input.fire()` is a silent no-op (and a `TypeError` outside `safe()`).
+ * The trigger pointer returned by `asTrigger()` is the object carrying `fire()`.
+ *
+ * Resolution order: the `asTrigger()` pointer when it has `fire()`, else a
+ * direct `fire()` (structural fakes, future runtimes). Returns whether a fire
+ * actually happened, so diagnostics never count a no-op as a trigger fire.
+ *
+ * Exported for the real-runtime regression test; not part of the package API.
+ */
+export function fireTriggerInput(input: RiveInputLike): boolean {
+  const pointer =
+    typeof input.asTrigger === "function" ? safeCall<RiveInputLike | null>(() => input.asTrigger!(), null) : null;
+  const target = pointer && typeof pointer.fire === "function" ? pointer : input;
+  if (typeof target.fire !== "function") return false;
+  return safeCall(() => {
+    target.fire!();
+    return true;
+  }, false);
 }
 
 function defaultBytesFetch(): RiveBytesFetch | null {
