@@ -85,6 +85,7 @@ import {
   type RiveRuntimeLike,
   type RiveRuntimeLoader,
   type RiveStateMachineInstanceLike,
+  type RiveValueInputLike,
 } from "./runtime.js";
 
 /** The adapter-specific transition budget (the state machine owns timing). */
@@ -794,9 +795,9 @@ export class RiveAdapter implements StageAdapter {
     }
     if (kind === "bool") {
       const value = typeof mapping.value === "boolean" ? mapping.value : mapping.value !== 0;
-      input.value = value;
+      writeInputValue(input, "bool", value);
     } else {
-      input.value = typeof mapping.value === "number" ? mapping.value : 1;
+      writeInputValue(input, "number", typeof mapping.value === "number" ? mapping.value : 1);
     }
     if (channel === "expression") this.expressionWrites += 1;
     else this.stanceWrites += 1;
@@ -821,10 +822,10 @@ export class RiveAdapter implements StageAdapter {
     }
     if (kind === "bool") {
       const declared = typeof mapping.value === "boolean" ? mapping.value : true;
-      input.value = declared && amplitude > 0;
+      writeInputValue(input, "bool", declared && amplitude > 0);
     } else {
       const scale = typeof mapping.value === "number" ? mapping.value : 1;
-      input.value = clamp01(amplitude * scale);
+      writeInputValue(input, "number", clamp01(amplitude * scale));
     }
     this.visemeWrites += 1;
   }
@@ -835,17 +836,38 @@ export class RiveAdapter implements StageAdapter {
     const input = this.session?.inputs.get(mapping.input);
     if (!input) return;
     const kind = this.inputKind(input);
-    if (kind === "bool") input.value = false;
-    else if (kind === "number") input.value = 0;
+    if (kind === "bool") writeInputValue(input, "bool", false);
+    else if (kind === "number") writeInputValue(input, "number", 0);
   }
 
   private inputKind(input: RiveInputLike): RiveInputKind {
     const types = this.runtime?.SMIInput;
-    if (types) {
+    // Only a complete `SMIInput` enum identifies the kind by number. On the
+    // pinned 2.54.0 the export exists but carries no constants
+    // (`SMIInput.bool === undefined`), so a type comparison against it matches
+    // nothing and would fall through to the (absent) flat `value`.
+    if (
+      types &&
+      typeof types.bool === "number" &&
+      typeof types.number === "number" &&
+      typeof types.trigger === "number"
+    ) {
       if (input.type === types.trigger) return "trigger";
       if (input.type === types.number) return "number";
       if (input.type === types.bool) return "bool";
     }
+    // The specialization pointers are the runtime's own answer: `asBool()`
+    // returns a value holder for boolean inputs and `null` otherwise (same for
+    // `asNumber()`).
+    const boolPointer =
+      typeof input.asBool === "function" ? safeCall<RiveValueInputLike | null>(() => input.asBool!(), null) : null;
+    if (boolPointer) return "bool";
+    const numberPointer =
+      typeof input.asNumber === "function"
+        ? safeCall<RiveValueInputLike | null>(() => input.asNumber!(), null)
+        : null;
+    if (numberPointer) return "number";
+    // Flat-value hosts / older shapes.
     if (typeof input.value === "boolean") return "bool";
     if (typeof input.value === "number") return "number";
     return "trigger";
@@ -1036,6 +1058,42 @@ export function fireTriggerInput(input: RiveInputLike): boolean {
   if (typeof target.fire !== "function") return false;
   return safeCall(() => {
     target.fire!();
+    return true;
+  }, false);
+}
+
+/**
+ * Write a boolean or number state-machine input and report whether a write ran.
+ *
+ * `@rive-app/canvas-advanced@2.54.0` keeps the value on the specialization
+ * pointer returned by `asBool()` / `asNumber()`; the base `SMIInput` has no
+ * `value` property, so a direct `input.value = x` creates a phantom own
+ * property that never reaches the state machine (the input-type enum is also
+ * empty on that build — see `RiveAdapter.inputKind`). Write through the
+ * pointer when the runtime exposes one and fall back to a flat `value` for
+ * hosts/fakes that carry it directly.
+ */
+export function writeInputValue(
+  input: RiveInputLike,
+  kind: "bool" | "number",
+  value: boolean | number,
+): boolean {
+  const toPointer = kind === "bool" ? input.asBool : input.asNumber;
+  const pointer =
+    typeof toPointer === "function"
+      ? safeCall<RiveValueInputLike | null>(() => toPointer.call(input), null)
+      : null;
+  if (pointer) {
+    return safeCall(() => {
+      pointer.value = value;
+      return true;
+    }, false);
+  }
+  // A runtime that implements the specialization but returned null says this
+  // input is not of that kind: do not fall back to a phantom flat property.
+  if (typeof toPointer === "function" && pointer === null) return false;
+  return safeCall(() => {
+    input.value = value;
     return true;
   }, false);
 }

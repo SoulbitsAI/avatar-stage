@@ -567,6 +567,82 @@ describe("error path", () => {
   });
 });
 
+describe("value writes on the pinned runtime shape (no SMIInput#value)", () => {
+  /**
+   * `@rive-app/canvas-advanced@2.54.0` has no `SMIInput#value` and its
+   * `SMIInput` export carries no type constants (`SMIInput.bool === undefined`).
+   * The value lives only on the `asBool()` / `asNumber()` pointer, so a flat
+   * `input.value = x` is a silent no-op — these inputs model exactly that and
+   * fail if the adapter ever writes the base input again.
+   */
+  it("writes an expression boolean through asBool() and releases the previous key", async () => {
+    const { adapter, session } = await mounted({
+      spec: { inputs: INPUTS, pinnedInputs: true },
+      state: stateWith({ expression: "neutral" }),
+    });
+
+    adapter.transition(stateWith({ expression: "joy" }), {
+      crossfadeMs: 300,
+      reason: "expression",
+    });
+
+    expect(input(session, "expr_joy").writes).toEqual([true]);
+    // written true at mount (the neutral default), then released to false.
+    expect(input(session, "expr_neutral").writes).toEqual([true, false]);
+    expect(adapter.getDiagnostics().expressionWrites).toBe(2);
+  });
+
+  it("writes a number expression mapping through asNumber()", async () => {
+    const { adapter, session } = await mounted({
+      spec: { inputs: INPUTS, pinnedInputs: true },
+      state: stateWith({ expression: "neutral" }),
+    });
+
+    adapter.transition(stateWith({ expression: "anger" }), {
+      crossfadeMs: 300,
+      reason: "expression",
+    });
+
+    expect(input(session, "expression").writes).toEqual([0.25]);
+  });
+
+  it("writes the viseme number through asNumber() and releases it on silence", async () => {
+    const { adapter, session } = await mounted({
+      spec: { inputs: INPUTS, pinnedInputs: true },
+      state: stateWith({ expression: "neutral" }),
+    });
+
+    adapter.setSpeaking("aa", 0.8);
+    expect(input(session, "mouth_aa").writes).toEqual([0.8]);
+
+    adapter.setSpeaking(null, 0);
+    expect(input(session, "mouth_aa").writes.at(-1)).toBe(0);
+    expect(input(session, "mouth_sil").writes.at(-1)).toBe(0);
+    expect(adapter.getDiagnostics().visemeWrites).toBeGreaterThanOrEqual(2);
+  });
+
+  it("classifies the three kinds from the specialization pointers", async () => {
+    const { adapter, session } = await mounted({
+      spec: {
+        inputs: [
+          { name: "a_bool", type: "bool" },
+          { name: "a_number", type: "number", value: 0 },
+          { name: "a_trigger", type: "trigger" },
+        ],
+        pinnedInputs: true,
+      },
+      state: stateWith({ expression: "neutral" }),
+    });
+
+    // A trigger still fires through asTrigger().fire(); bools/numbers write via
+    // their pointers (a misclassification shows up as a fire or no write).
+    (adapter as unknown as { applyActivityTrigger(name: string, label: string, active: boolean): void })
+      .applyActivityTrigger("a_trigger", "speaking", true);
+    expect(input(session, "a_trigger").fires).toBe(1);
+    expect(input(session, "a_bool").writes).toEqual([]);
+  });
+});
+
 describe("teardown", () => {
   it("frees the renderer, state machine, artboard and file", async () => {
     const { adapter, runtime, session } = await mounted({

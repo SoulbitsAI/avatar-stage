@@ -62,9 +62,24 @@ export interface RiveInputLike {
    * `fireTriggerInput()` (adapter.ts) rather than calling this directly.
    */
   fire?(): void;
-  asBool?(): RiveInputLike;
-  asNumber?(): RiveInputLike;
-  asTrigger?(): RiveInputLike;
+  asBool?(): RiveValueInputLike | null;
+  asNumber?(): RiveValueInputLike | null;
+  asTrigger?(): RiveInputLike | null;
+}
+
+/**
+ * The value carrier returned by `SMIInput.asBool()` / `asNumber()` on the
+ * runtime.
+ *
+ * **Why this exists:** `@rive-app/canvas-advanced@2.54.0` keeps an SMIInput's
+ * value on these specialization pointers only — the base input has no `value`
+ * property (`'value' in input === false`). Assigning `input.value = true`
+ * creates a phantom JS property that never reaches the state machine; the
+ * write must go through `asBool().value` / `asNumber().value` (see
+ * `writeInputValue()` in adapter.ts).
+ */
+export interface RiveValueInputLike {
+  value: boolean | number;
 }
 
 /** A state-machine instance (the thing the adapter advances and drives). */

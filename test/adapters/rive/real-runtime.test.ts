@@ -24,7 +24,7 @@ import { createRequire } from "node:module";
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-import { fireTriggerInput } from "../../../src/adapters/rive/adapter.js";
+import { fireTriggerInput, writeInputValue } from "../../../src/adapters/rive/adapter.js";
 import type { RiveInputLike } from "../../../src/adapters/rive/runtime.js";
 
 /** The fixture's trigger input -> the state its accent layer transitions to. */
@@ -164,6 +164,74 @@ function triggerInputs(session: { stateMachine: RealStateMachineInstance }): Map
   }
   return found;
 }
+
+describe.skipIf(skipReason !== null)("pinned runtime value writes (@rive-app/canvas-advanced 2.54.0)", () => {
+  /** Find one input by name (the fixture declares all 28). */
+  function findInput(
+    session: { stateMachine: RealStateMachineInstance },
+    name: string,
+  ): RiveInputLike | null {
+    for (let i = 0; i < session.stateMachine.inputCount(); i += 1) {
+      const candidate = session.stateMachine.input(i);
+      if (candidate.name === name) return candidate;
+    }
+    return null;
+  }
+
+  it("has no flat SMIInput#value: the value lives on the asBool()/asNumber() pointer", async () => {
+    const session = await openSession();
+    try {
+      const joy = findInput(session, "expr_joy")!;
+      const mouth = findInput(session, "mouth_aa")!;
+      // If these ever exist, the runtime grew a flat value — re-check the helper.
+      expect("value" in joy).toBe(false);
+      expect("value" in mouth).toBe(false);
+      expect(typeof joy.asBool?.()?.value).toBe("boolean");
+      expect(typeof mouth.asNumber?.()?.value).toBe("number");
+      // A specialization for another kind returns null (kind detection relies on it).
+      expect(joy.asNumber?.() ?? null).toBeNull();
+      expect(mouth.asBool?.() ?? null).toBeNull();
+    } finally {
+      closeSession(session);
+    }
+  });
+
+  it("enters expr_joy when a boolean is written through writeInputValue", async () => {
+    const session = await openSession();
+    try {
+      const joy = findInput(session, "expr_joy")!;
+      const neutral = findInput(session, "expr_neutral")!;
+
+      expect(writeInputValue(neutral, "bool", false)).toBe(true);
+      expect(writeInputValue(joy, "bool", true)).toBe(true);
+      expect(advanceAndReadChanges(session)).toEqual(["expr_joy"]);
+    } finally {
+      closeSession(session);
+    }
+  });
+
+  it("enters the vowel mouth state when a number is written through writeInputValue", async () => {
+    const session = await openSession();
+    try {
+      const mouth = findInput(session, "mouth_aa")!;
+      expect(writeInputValue(mouth, "number", 0.9)).toBe(true);
+      expect(advanceAndReadChanges(session)).toEqual(["v_aa"]);
+    } finally {
+      closeSession(session);
+    }
+  });
+
+  it("refuses a write of the wrong kind instead of creating a phantom value", async () => {
+    const session = await openSession();
+    try {
+      const joy = findInput(session, "expr_joy")!;
+      expect(writeInputValue(joy, "number", 1)).toBe(false);
+      expect("value" in joy).toBe(false);
+    } finally {
+      closeSession(session);
+    }
+  });
+});
 
 describe.skipIf(skipReason !== null)("pinned runtime triggers (@rive-app/canvas-advanced 2.54.0)", () => {
   it("exposes the three activity triggers with the runtime shape the fix handles", async () => {

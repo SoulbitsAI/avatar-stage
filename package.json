@@ -1,6 +1,6 @@
 {
   "name": "@soulbitsai/avatar-stage",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Framework-free avatar stage core: engine event reducer, adapter registry, viseme model and the RN <-> WebView bridge protocol.",
   "license": "Apache-2.0",
   "type": "module",

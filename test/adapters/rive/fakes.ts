@@ -15,6 +15,7 @@ import type {
   RiveRendererLike,
   RiveRuntimeLike,
   RiveStateMachineInstanceLike,
+  RiveValueInputLike,
 } from "../../../src/adapters/rive/runtime.js";
 
 /** The numeric constants the runtime exposes on `SMIInput`. */
@@ -95,12 +96,12 @@ export class FakeInput implements RiveInputLike {
     this.timeline.push({ input: this.name, action: "set", value: next });
   }
 
-  asBool(): RiveInputLike {
-    return this;
+  asBool(): RiveValueInputLike {
+    return this as unknown as RiveValueInputLike;
   }
 
-  asNumber(): RiveInputLike {
-    return this;
+  asNumber(): RiveValueInputLike {
+    return this as unknown as RiveValueInputLike;
   }
 
   asTrigger(): RiveInputLike {
@@ -108,10 +109,87 @@ export class FakeInput implements RiveInputLike {
   }
 }
 
+/**
+ * An input with the exact `@rive-app/canvas-advanced@2.54.0` value shape:
+ * the base input has **no `value` property**; the value lives on the object
+ * returned by `asBool()` / `asNumber()`, and those return `null` for inputs of
+ * another kind. A flat `input.value = x` write creates a phantom own property
+ * and never records here — only the specialization pointer does.
+ */
+export class PinnedInput implements RiveInputLike {
+  declare value: boolean | number | undefined;
+  readonly name: string;
+  readonly type: number;
+  readonly writes: Array<boolean | number> = [];
+  fires = 0;
+  current: boolean | number | undefined;
+  private readonly boolHolder: RiveValueInputLike | null;
+  private readonly numberHolder: RiveValueInputLike | null;
+  private readonly triggerPointer: RiveInputLike | null;
+
+  constructor(spec: FakeInputSpec, timeline: FakeInputEvent[] = []) {
+    this.name = spec.name;
+    this.type = FAKE_INPUT_TYPES[spec.type];
+    this.current = spec.value;
+    const self = this;
+    const record = (next: boolean | number) => {
+      self.current = next;
+      self.writes.push(next);
+      timeline.push({ input: self.name, action: "set", value: next });
+    };
+    this.boolHolder =
+      spec.type === "bool"
+        ? {
+            get value() {
+              return self.current as boolean;
+            },
+            set value(next: boolean | number) {
+              record(next);
+            },
+          }
+        : null;
+    this.numberHolder =
+      spec.type === "number"
+        ? {
+            get value() {
+              return self.current as number;
+            },
+            set value(next: boolean | number) {
+              record(next);
+            },
+          }
+        : null;
+    this.triggerPointer =
+      spec.type === "trigger"
+        ? {
+            name: spec.name,
+            type: this.type,
+            value: undefined,
+            fire: () => {
+              self.fires += 1;
+              timeline.push({ input: self.name, action: "fire" });
+            },
+          }
+        : null;
+  }
+
+  asBool(): RiveValueInputLike | null {
+    return this.boolHolder;
+  }
+
+  asNumber(): RiveValueInputLike | null {
+    return this.numberHolder;
+  }
+
+  asTrigger(): RiveInputLike | null {
+    return this.triggerPointer;
+  }
+}
+
 /** One fake state-machine instance. */
 export class FakeStateMachineInstance implements RiveStateMachineInstanceLike {
   readonly name: string;
-  readonly inputs: FakeInput[] = [];
+  readonly inputs: Array<FakeInput | PinnedInput> = [];
   readonly advances: number[] = [];
   deleted = false;
 
@@ -122,14 +200,18 @@ export class FakeStateMachineInstance implements RiveStateMachineInstanceLike {
     timeline: FakeInputEvent[] = [],
   ) {
     this.name = (stateMachine as { name?: string } | null)?.name ?? "state-machine";
-    for (const input of spec.inputs ?? []) this.inputs.push(new FakeInput(input, timeline));
+    for (const input of spec.inputs ?? []) {
+      this.inputs.push(
+        spec.pinnedInputs ? new PinnedInput(input, timeline) : new FakeInput(input, timeline),
+      );
+    }
   }
 
   inputCount(): number {
     return this.inputs.length;
   }
 
-  input(index: number): FakeInput {
+  input(index: number): FakeInput | PinnedInput {
     const input = this.inputs[index];
     if (!input) throw new Error(`no input at index ${index}`);
     return input;
@@ -145,7 +227,7 @@ export class FakeStateMachineInstance implements RiveStateMachineInstanceLike {
   }
 
   /** Convenience for assertions. */
-  byName(name: string): FakeInput | null {
+  byName(name: string): FakeInput | PinnedInput | null {
     return this.inputs.find((input) => input.name === name) ?? null;
   }
 }
@@ -264,6 +346,11 @@ export interface FakeRuntimeSpec {
   failLoad?: Error;
   /** Throw from `makeRenderer()` (no canvas context). */
   failRenderer?: Error;
+  /**
+   * Model the pinned 2.54.0 value shape: inputs are `PinnedInput` (no flat
+   * `value`) and the runtime's `SMIInput` export carries no type constants.
+   */
+  pinnedInputs?: boolean;
 }
 
 /** The recording runtime (the object the loader resolves). */
@@ -273,7 +360,7 @@ export class FakeRuntime implements RiveRuntimeLike {
     center: { x: 0, y: 0 },
     topCenter: { x: 0, y: -1 },
   };
-  readonly SMIInput = { ...FAKE_INPUT_TYPES };
+  readonly SMIInput: { bool: number; number: number; trigger: number };
   readonly StateMachineInstance: new (
     stateMachine: unknown,
     artboard: RiveArtboardLike,
@@ -291,6 +378,10 @@ export class FakeRuntime implements RiveRuntimeLike {
   constructor(spec: FakeRuntimeSpec = {}) {
     this.spec = spec;
     const runtime = this;
+    // 2.54.0's `SMIInput` export exists as a function with no constants.
+    this.SMIInput = spec.pinnedInputs
+      ? ({} as { bool: number; number: number; trigger: number })
+      : { ...FAKE_INPUT_TYPES };
     this.StateMachineInstance = class extends FakeStateMachineInstance {
       constructor(stateMachine: unknown, artboard: RiveArtboardLike) {
         super(runtime.spec, stateMachine, artboard, runtime.timeline);
