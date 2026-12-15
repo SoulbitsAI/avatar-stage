@@ -369,6 +369,52 @@ describe("shared clock", () => {
   });
 });
 
+describe("view_change on the bridge (0.2.0)", () => {
+  it("rides the STATE channel in FIFO order with lifecycle events (record 3-4)", () => {
+    const viewEvent: BridgeEnvelope = {
+      v: 1,
+      type: "stage/event",
+      event: {
+        type: "view_change",
+        payload: { view: { center: [0.5, 0.5], scale: 2 }, source: "gesture", override: true, durationMs: 0 },
+        t: 10,
+      },
+    };
+    expect(channelOf(viewEvent)).toBe(BRIDGE_CHANNEL.STATE);
+
+    const batcher = createBridgeBatcher();
+    batcher.enqueue({
+      v: 1,
+      type: "stage/event",
+      event: { type: "host/playback", payload: { active: false }, t: 10 },
+    });
+    batcher.enqueue(viewEvent);
+    batcher.enqueue({
+      v: 1,
+      type: "stage/event",
+      event: { type: "STT_SPEECH_STARTED", payload: {}, t: 10 },
+    });
+    const flushed = batcher.flush({ now: 10, force: true });
+    expect(flushed.map((envelope) => (envelope as StageEventEnvelope).event.type)).toEqual([
+      "host/playback",
+      "view_change",
+      "STT_SPEECH_STARTED",
+    ]);
+    expect(batcher.stats()).toMatchObject({ enqueued: 3, flushed: 3, coalesced: 0, dropped: 0 });
+  });
+
+  it("round-trips a stage/view_change envelope", () => {
+    const envelope: BridgeEnvelope = {
+      v: 1,
+      type: "stage/event",
+      event: { type: "view_change", payload: { view: "face", source: "host", durationMs: 500 }, t: 5 },
+    };
+    const decoded = decodeEnvelope(encodeEnvelope(envelope));
+    expect(decoded.ok).toBe(true);
+    if (decoded.ok) expect(decoded.envelope).toEqual(envelope);
+  });
+});
+
 describe("toWireState", () => {
   it("projects state with snake_case keys and a warning count", () => {
     let state = createInitialState({ entityId: "e1" });
@@ -391,6 +437,7 @@ describe("toWireState", () => {
         "speaking",
         "stance_key",
         "thinking",
+        "view",
         "warnings",
       ].sort(),
     );
@@ -405,6 +452,13 @@ describe("toWireState", () => {
       last_event_at: 6,
       warnings: 0,
       speaking: { active: false, amplitude: 0.5, viseme: "aa" },
+      view: {
+        current: { center: [0.5, 0.5], scale: 1 },
+        target: { center: [0.5, 0.5], scale: 1 },
+        name: "body",
+        source: "default",
+        override: false,
+      },
     });
   });
 });

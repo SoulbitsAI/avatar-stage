@@ -136,6 +136,7 @@ describe("event type strings mirror events/events.go", () => {
     expect(STAGE_EVENT_TYPES).toContain(STAGE_LOCAL_EVENT_TYPE.SNAPSHOT);
     expect(STAGE_EVENT_TYPES).toContain(STAGE_LOCAL_EVENT_TYPE.HOST_VISEME);
     expect(STAGE_EVENT_TYPES).toContain(STAGE_LOCAL_EVENT_TYPE.HOST_PLAYBACK);
+  expect(STAGE_EVENT_TYPES).toContain(STAGE_LOCAL_EVENT_TYPE.VIEW_CHANGE);
   });
 });
 

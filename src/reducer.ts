@@ -24,8 +24,20 @@ import {
   type ExpressionSetPayload,
   type StageEvent,
   type UtterancePayload,
+  type ViewChangePayload,
 } from "./events.js";
 import { normalizeViseme, type Viseme } from "./viseme.js";
+import {
+  VIEW_BODY_NAME,
+  VIEW_DEFAULTS,
+  VIEW_FACE_NAME,
+  cloneViewPreset,
+  resolveViewTarget,
+  viewsEqual,
+  type StageViewState,
+  type ViewPreset,
+  type ViewSource,
+} from "./view.js";
 
 /** `neutral` is the only key every appearance must implement (decision #4). */
 export const NEUTRAL_EXPRESSION_KEY = "neutral";
@@ -39,6 +51,8 @@ export type StageWarningCode =
   | "foreign_entity"
   | "invalid_amplitude"
   | "unknown_viseme"
+  | "unknown_view"
+  | "invalid_view"
   | "unhandled_event";
 
 /** One warning. `count` is intentionally absent: dedupe keeps replay idempotent. */
@@ -122,6 +136,8 @@ export interface AvatarStageState {
   warnings: StageWarning[];
   /** Effective vocabulary, when known. Drives unknown-key degradation. */
   vocabulary: StageVocabulary | null;
+  /** Zoom/view state (0.2.0): eased current view, target and gesture override. */
+  view: StageViewState;
 }
 
 /** State shape alias used by the spec (`{expression, stance, appearance, ...}`). */
@@ -153,6 +169,34 @@ export function createInitialState(options: InitialStateOptions = {}): AvatarSta
     lastEventAt: null,
     warnings: [],
     vocabulary: options.vocabulary ?? null,
+    view: initialViewState(),
+  };
+}
+
+/** Fresh view state: the default `body` view, resting on itself. */
+function initialViewState(): StageViewState {
+  return {
+    current: cloneViewPreset(VIEW_DEFAULTS.body),
+    target: cloneViewPreset(VIEW_DEFAULTS.body),
+    name: VIEW_BODY_NAME,
+    source: "default",
+    override: false,
+  };
+}
+
+/**
+ * Replace `state.view.current` with the eased value the stage tick computed
+ * (pure; returns the same state when unchanged). `current` is the only field
+ * that moves without an event — the reducer itself never reads a clock.
+ */
+export function setViewCurrent(state: AvatarStageState, current: ViewPreset): AvatarStageState {
+  if (viewsEqual(state.view.current, current)) return state;
+  return {
+    ...state,
+    view: {
+      ...state.view,
+      current: { center: [current.center[0], current.center[1]], scale: current.scale },
+    },
   };
 }
 
@@ -193,6 +237,10 @@ export function parseKeyList(raw: string | null | undefined): string[] | null {
   if (typeof raw !== "string" || raw.trim() === "") return [];
   try {
     const parsed: unknown = JSON.parse(raw);
+    // The engine's default for an unset key list is the JSON literal `null`
+    // (Go's `nil` slice marshals to `null`): treat it as "not set", not as a
+    // malformed value (fixes the false `malformed_stance_keys` warning).
+    if (parsed === null) return [];
     if (!Array.isArray(parsed)) return null;
     return parsed.filter((item): item is string => typeof item === "string");
   } catch {
@@ -351,10 +399,20 @@ export function reduce(state: AvatarStageState, event: StageEvent): AvatarStageS
         ? stance.key
         : state.stance;
 
+      // A strong-expression event (a new non-neutral key) ends a gesture
+      // override, so auto-zoom can take over again (view contract).
+      const nextKey = resolved.key === "" ? state.expression.key : resolved.key;
+      const strongChange =
+        nextKey !== state.expression.key && nextKey !== NEUTRAL_EXPRESSION_KEY;
+
       return {
         ...state,
         expression,
         stance: nextStance,
+        view:
+          strongChange && state.view.override
+            ? { ...state.view, override: false }
+            : state.view,
         lastEventAt: at,
         warnings,
       };
@@ -405,6 +463,7 @@ export function reduce(state: AvatarStageState, event: StageEvent): AvatarStageS
 
       const durationMs = speakingDurationMs(payload);
       const until = durationMs > 0 && at !== null ? at + durationMs : state.speaking.until;
+      const opensSpeaking = state.speaking.active !== true;
       return {
         ...state,
         speaking: {
@@ -414,6 +473,11 @@ export function reduce(state: AvatarStageState, event: StageEvent): AvatarStageS
           startedAt: at,
           until,
         },
+        // Speaking starting is an activity event: it ends a gesture override.
+        view:
+          opensSpeaking && state.view.override
+            ? { ...state.view, override: false }
+            : state.view,
         lastEventAt: at,
       };
     }
@@ -489,9 +553,14 @@ export function reduce(state: AvatarStageState, event: StageEvent): AvatarStageS
           typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs > 0 && at !== null
             ? at + durationMs
             : state.speaking.until;
+        const opensSpeaking = state.speaking.active !== true;
         return {
           ...state,
           speaking: { ...state.speaking, active: true, startedAt: at, until },
+          view:
+            opensSpeaking && state.view.override
+              ? { ...state.view, override: false }
+              : state.view,
           lastEventAt: at,
         };
       }
@@ -501,6 +570,9 @@ export function reduce(state: AvatarStageState, event: StageEvent): AvatarStageS
         lastEventAt: at,
       };
     }
+
+    case STAGE_LOCAL_EVENT_TYPE.VIEW_CHANGE:
+      return applyViewChange(state, event.payload, at);
 
     default: {
       // Exhaustiveness: a new StageEvent member must be handled above.
@@ -519,6 +591,99 @@ export function reduceAll(
   let next = state;
   for (const event of events) next = reduce(next, event);
   return next;
+}
+
+/**
+ * `view_change` semantics (explicit-set / hold, mirroring `stance_key`):
+ *
+ *   - payload or `view` omitted: hold — the view (and its override) is unchanged;
+ *   - `view: null` / `""`: clear to the default `body` view, override off;
+ *   - `view: "<name>"`: resolve against the built-in presets (`body`, `face` —
+ *     the stage resolves manifest-declared names before reducing); unknown
+ *     names hold with an `unknown_view` warning;
+ *   - `view: {center, scale}`: explicit geometry (validated/clamped); junk
+ *     holds with an `invalid_view` warning.
+ *
+ * `override` defaults to true for explicit `gesture`/`host` selections and
+ * false for `auto`/`default`; it is cleared again by the next speaking start
+ * or strong (non-neutral) expression change.
+ */
+function applyViewChange(
+  state: AvatarStageState,
+  payload: ViewChangePayload | undefined,
+  at: number | null,
+): AvatarStageState {
+  if (!payload || payload.view === undefined) {
+    return { ...state, lastEventAt: at };
+  }
+  if (payload.view === null || payload.view === "") {
+    return {
+      ...state,
+      view: {
+        current: state.view.current,
+        target: cloneViewPreset(VIEW_DEFAULTS.body),
+        name: VIEW_BODY_NAME,
+        source: "default",
+        override: false,
+      },
+      lastEventAt: at,
+    };
+  }
+  const source: ViewSource =
+    payload.source === "default" ||
+    payload.source === "auto" ||
+    payload.source === "gesture" ||
+    payload.source === "host"
+      ? payload.source
+      : "host";
+  const override =
+    typeof payload.override === "boolean"
+      ? payload.override
+      : source !== "auto" && source !== "default";
+
+  if (typeof payload.view === "string") {
+    const name = payload.view.trim();
+    const builtin =
+      name === VIEW_BODY_NAME
+        ? VIEW_DEFAULTS.body
+        : name === VIEW_FACE_NAME
+          ? VIEW_DEFAULTS.face
+          : undefined;
+    if (!builtin) {
+      return warn(state, "unknown_view", name, at);
+    }
+    return {
+      ...state,
+      view: {
+        current: state.view.current,
+        target: cloneViewPreset(builtin),
+        name,
+        source,
+        override,
+      },
+      lastEventAt: at,
+    };
+  }
+
+  const resolved = resolveViewTarget({}, payload.view);
+  if (!resolved) {
+    return warn(state, "invalid_view", null, at);
+  }
+  const recordedName =
+    typeof payload.name === "string" && payload.name.trim() !== ""
+      ? payload.name.trim()
+      : null;
+  return {
+    ...state,
+    view: {
+      current: state.view.current,
+      target: resolved,
+      name: recordedName,
+      source,
+      override,
+    },
+    lastEventAt: at,
+  };
 }
 
 function warn(

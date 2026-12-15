@@ -312,6 +312,13 @@ export class FakeRenderer implements RiveRendererLike {
   flushes = 0;
   draws = 0;
   deleted = false;
+  /** Every `align()` call's arguments, in order (for view-transform assertions). */
+  readonly alignCalls: Array<{
+    fit: unknown;
+    alignment: unknown;
+    frame: RiveAabb;
+    content: RiveAabb;
+  }> = [];
 
   beginFrame(_clear?: boolean): void {
     this.frames += 1;
@@ -325,8 +332,14 @@ export class FakeRenderer implements RiveRendererLike {
     this.restores += 1;
   }
 
-  align(_fit: unknown, _alignment: unknown, _frame: RiveAabb, _content: RiveAabb): void {
+  align(fit: unknown, alignment: unknown, frame: RiveAabb, content: RiveAabb): void {
     this.aligns += 1;
+    this.alignCalls.push({
+      fit,
+      alignment,
+      frame: { ...frame },
+      content: { ...content },
+    });
   }
 
   flush(): void {

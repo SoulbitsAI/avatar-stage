@@ -19,6 +19,13 @@
 
 import type { AvatarStageState } from "./reducer.js";
 import type { Viseme } from "./viseme.js";
+import type {
+  ViewApplyOptions,
+  ViewApplyResult,
+  ViewMetrics,
+  ViewPreset,
+  ViewTarget,
+} from "./view.js";
 
 /** Where an adapter mounts. Desktop passes the stage element, app passes the WebView body. */
 export type StageMountTarget = HTMLElement | OffscreenCanvas | HTMLCanvasElement;
@@ -94,6 +101,18 @@ export interface AppearanceManifest {
    * `content_sha256` to substitute authored asset references with URLs.
    */
   assets?: AppearanceAsset[];
+  /**
+   * Named focus presets for the shared view contract (0.2.0): artboard point
+   * to centre on (normalised 0..1 from the top-left) + magnification relative
+   * to the whole-artboard fit. Absent = the defaults `body` `{[0.5,0.5], 1}` /
+   * `face` `{[0.5,0.22], 2}` (see `resolveViewPresets`).
+   */
+  views?: Record<string, ViewPreset>;
+  /**
+   * Optional face/head points a rig generator may emit; used to derive the
+   * default `face` view when `views` does not declare one.
+   */
+  anchors?: Record<string, unknown>;
   /** Forward compatibility for variant-specific fields. */
   [key: string]: unknown;
 }
@@ -152,6 +171,22 @@ export interface StageAdapter {
 
   /** Blend toward `state` over `options.crossfadeMs` (0 = snap). */
   transition(state: AvatarStageState, options: TransitionOptions): void;
+
+  /**
+   * Apply the view transform (0.2.0): a named manifest view (`"face"`,
+   * `"body"`, any declared `views` key) or explicit geometry, eased over
+   * `options.durationMs` (0/omitted = snap). Every adapter implements this so
+   * hosts share one contract; an adapter that cannot transform reports
+   * `{ok: false, code: "unsupported", reason}` instead of throwing.
+   */
+  setView(view: ViewTarget, options: ViewApplyOptions): ViewApplyResult;
+
+  /**
+   * Optional: fitted geometry for gesture math (`clip`-space viewport and
+   * scale-1 whole-artboard box). Hosts use it to map touch deltas to artboard
+   * coordinates; adapters that omit it get the stage-box approximation.
+   */
+  getViewMetrics?(): ViewMetrics | null;
 
   /** Release GPU/media/decoder resources. Must be safe to call twice. */
   destroy(): void;

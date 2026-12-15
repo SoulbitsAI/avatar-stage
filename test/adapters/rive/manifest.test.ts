@@ -319,3 +319,63 @@ describe("stance mapping resolution", () => {
     expect(resolveStanceMapping(manifest, "").reason).toBe("none");
   });
 });
+
+describe("manifest views grammar (0.2.0)", () => {
+  it("defaults to body/face when a manifest declares no views (0.1.3 compatibility)", () => {
+    const manifest = parsed(AUTHORED);
+    expect(manifest.views).toEqual({
+      body: { center: [0.5, 0.5], scale: 1 },
+      face: { center: [0.5, 0.22], scale: 2 },
+    });
+    // No new issues appear for a manifest without `views`.
+    expect(manifest.issues).toEqual([]);
+    expect(validateRiveManifest(RESOLVED).ok).toBe(true);
+  });
+
+  it("parses declared views (including extra named presets) and preserves unknown fields", () => {
+    const manifest = parsed({
+      ...AUTHORED,
+      views: {
+        body: { center: [0.5, 0.5], scale: 1.0 },
+        face: { center: [0.5, 0.17], scale: 2.4 },
+        bust: { center: [0.5, 0.3], scale: 1.8 },
+      },
+      "x-extra": { kept: true },
+    });
+    expect(manifest.views.face).toEqual({ center: [0.5, 0.17], scale: 2.4 });
+    expect(manifest.views.bust).toEqual({ center: [0.5, 0.3], scale: 1.8 });
+    expect(manifest.issues).toEqual([]);
+    expect((manifest.raw as Record<string, unknown>)["x-extra"]).toEqual({ kept: true });
+  });
+
+  it("derives the face preset from anchors when views.face is absent", () => {
+    const manifest = parsed({
+      ...AUTHORED,
+      anchors: { face: [0.42, 0.19] },
+    });
+    expect(manifest.views.face).toEqual({ center: [0.42, 0.19], scale: 2 });
+    expect(manifest.views.body).toEqual({ center: [0.5, 0.5], scale: 1 });
+
+    const head = parsed({
+      ...AUTHORED,
+      anchors: { head: { x: 0.4, y: 0.16, scale: 2.8 } },
+    });
+    expect(head.views.face).toEqual({ center: [0.4, 0.16], scale: 2.8 });
+  });
+
+  it("reports malformed views entries as warnings and keeps the defaults", () => {
+    const validation = validateRiveManifest({
+      ...RESOLVED,
+      manifest: { ...AUTHORED, views: { face: { center: [0.5, 0.5], scale: "big" } } },
+    });
+    expect(validation.ok).toBe(true);
+    const viewIssue = validation.issues.find((issue) => issue.code === "malformed_view");
+    expect(viewIssue?.severity).toBe("warning");
+    expect(viewIssue?.path).toBe("views.face");
+    expect(validation.manifest.views.face).toEqual({ center: [0.5, 0.22], scale: 2 });
+
+    const notObject = parsed({ ...AUTHORED, views: "nope" });
+    expect(notObject.issues.some((issue) => issue.code === "malformed_view")).toBe(true);
+    expect(notObject.views.body).toEqual({ center: [0.5, 0.5], scale: 1 });
+  });
+});

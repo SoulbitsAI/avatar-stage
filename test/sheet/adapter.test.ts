@@ -276,3 +276,27 @@ describe("crossfade budget resolution", () => {
     expect(detectReducedMotion({})).toBe(false);
   });
 });
+
+describe("sheet adapter view contract (0.2.0)", () => {
+  it("reports setView as explicitly unsupported with a reason, without throwing", () => {
+    const { adapter } = mountedWith();
+    const result = adapter.setView("face", { durationMs: 500 });
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.code).toBe("unsupported");
+      expect(result.reason).toContain("object-fit: cover");
+      expect(result.reason.length).toBeGreaterThan(10);
+    }
+    const geometry = adapter.setView({ center: [0.5, 0.2], scale: 2 }, { durationMs: 0 });
+    expect(geometry).toMatchObject({ ok: false, code: "unsupported" });
+    // The adapter keeps rendering normally (no state corruption from setView).
+    expect(adapter.getDiagnostics().liveKey).toBe("neutral");
+  });
+
+  it("exposes no view metrics (gestures fall back to the stage box)", () => {
+    const { adapter } = mountedWith();
+    expect(
+      (adapter as unknown as { getViewMetrics?: unknown }).getViewMetrics,
+    ).toBeUndefined();
+  });
+});

@@ -696,3 +696,210 @@ describe("teardown", () => {
     expect(canvas.height).toBe(240);
   });
 });
+
+describe("view transform (0.2.0)", () => {
+  const VIEW_MANIFEST = {
+    ...MANIFEST,
+    manifest: {
+      ...AUTHORED,
+      views: {
+        body: { center: [0.5, 0.5], scale: 1 },
+        face: { center: [0.5, 0.17], scale: 2.4 },
+      },
+    },
+  };
+
+  const NEUTRAL = stateWith({ expression: "neutral" });
+
+  function lastAlignFrame(runtime: FakeRuntime) {
+    const renderer = runtime.renderers[runtime.renderers.length - 1]!;
+    return renderer.alignCalls[renderer.alignCalls.length - 1]!;
+  }
+
+  it("renders the identity frame at the default body view (0.1.3 compatible)", async () => {
+    const harness = await mounted();
+    const call = lastAlignFrame(harness.runtime);
+    expect(call.frame).toEqual({ minX: 0, minY: 0, maxX: 640, maxY: 480 });
+    expect(call.content).toEqual({ minX: 0, minY: 0, maxX: 500, maxY: 500 });
+    // The runtime's own fit/alignment enum values are still passed through.
+    expect(call.fit).toBe(harness.runtime.Fit.contain);
+    expect(call.alignment).toEqual(harness.runtime.Alignment.center);
+    expect(harness.adapter.getDiagnostics().view).toEqual({
+      current: { center: [0.5, 0.5], scale: 1 },
+      target: { center: [0.5, 0.5], scale: 1 },
+      name: "body",
+    });
+  });
+
+  it("applies a named view by transforming the align frame, leaving the fit math intact", async () => {
+    const harness = await mounted();
+    const result = harness.adapter.setView("face", { durationMs: 0 });
+    expect(result).toEqual({
+      ok: true,
+      view: { center: [0.5, 0.22], scale: 2 },
+      applied: true,
+    });
+    harness.adapter.update(NEUTRAL, 0);
+    const call = lastAlignFrame(harness.runtime);
+    // 640x480 canvas, 500x500 artboard: contain fits 480x480; face = [0.5,0.22] @2x
+    expect(call.frame.minX).toBeCloseTo(-320, 9);
+    expect(call.frame.maxX).toBeCloseTo(960, 9);
+    expect(call.frame.minY).toBeCloseTo(28.8, 9);
+    expect(call.frame.maxY).toBeCloseTo(988.8, 9);
+    expect(call.fit).toBe(harness.runtime.Fit.contain);
+    expect(call.alignment).toEqual(harness.runtime.Alignment.center);
+  });
+
+  it("uses manifest-declared views (face 2.4x focus 0.17) and swaps body back to identity", async () => {
+    const harness = await mounted({ manifest: VIEW_MANIFEST });
+    harness.adapter.setView("face", { durationMs: 0 });
+    harness.adapter.update(NEUTRAL, 0);
+    let call = lastAlignFrame(harness.runtime);
+    expect(call.frame.minX).toBeCloseTo(-448, 9);
+    expect(call.frame.maxX).toBeCloseTo(1088, 9);
+    expect(call.frame.minY).toBeCloseTo(44.16, 9);
+    expect(call.frame.maxY).toBeCloseTo(1196.16, 9);
+
+    const back = harness.adapter.setView("body", { durationMs: 0 });
+    expect(back.ok).toBe(true);
+    harness.adapter.update(NEUTRAL, 0);
+    call = lastAlignFrame(harness.runtime);
+    expect(call.frame).toEqual({ minX: 0, minY: 0, maxX: 640, maxY: 480 });
+  });
+
+  it("eases a view transition over durationMs using update()'s dt", async () => {
+    const harness = await mounted();
+    harness.adapter.setView("face", { durationMs: 500 });
+    harness.adapter.update(NEUTRAL, 0);
+    expect(harness.adapter.getDiagnostics().view.current).toEqual({
+      center: [0.5, 0.5],
+      scale: 1,
+    });
+    harness.adapter.update(NEUTRAL, 250);
+    const mid = harness.adapter.getDiagnostics().view.current;
+    expect(mid.center[1]).toBeCloseTo(0.36, 9);
+    expect(mid.scale).toBeCloseTo(1.5, 9);
+    harness.adapter.update(NEUTRAL, 250);
+    expect(harness.adapter.getDiagnostics().view.current).toEqual({
+      center: [0.5, 0.22],
+      scale: 2,
+    });
+    expect(harness.adapter.getDiagnostics().view.target).toEqual({
+      center: [0.5, 0.22],
+      scale: 2,
+    });
+  });
+
+  it("does not restart an in-flight transition for the same target", async () => {
+    const harness = await mounted();
+    harness.adapter.setView("face", { durationMs: 500 });
+    harness.adapter.update(NEUTRAL, 100); // elapsed 100
+    harness.adapter.setView("face", { durationMs: 500 }); // same target: keep going
+    harness.adapter.update(NEUTRAL, 400); // elapsed 500 -> done
+    expect(harness.adapter.getDiagnostics().view.current).toEqual({
+      center: [0.5, 0.22],
+      scale: 2,
+    });
+  });
+
+  it("retargets mid-flight from the currently eased view (no jump)", async () => {
+    const harness = await mounted();
+    harness.adapter.setView("face", { durationMs: 500 });
+    harness.adapter.update(NEUTRAL, 250);
+    const before = harness.adapter.getDiagnostics().view.current;
+    expect(before.scale).toBeCloseTo(1.5, 9);
+
+    harness.adapter.setView({ center: [0.5, 0.5], scale: 1 }, { durationMs: 100 });
+    harness.adapter.update(NEUTRAL, 0);
+    expect(harness.adapter.getDiagnostics().view.current).toEqual(before);
+    harness.adapter.update(NEUTRAL, 100);
+    expect(harness.adapter.getDiagnostics().view.current).toEqual({
+      center: [0.5, 0.5],
+      scale: 1,
+    });
+  });
+
+  it("clamps explicit geometry (scale [1,4], centre inside the artboard)", async () => {
+    const harness = await mounted();
+    const result = harness.adapter.setView(
+      { center: [-1, 2], scale: 9 },
+      { durationMs: 0 },
+    );
+    expect(result).toEqual({
+      ok: true,
+      view: { center: [0, 1], scale: 4 },
+      applied: true,
+    });
+    expect(harness.adapter.getDiagnostics().view.name).toBeNull();
+    const tiny = harness.adapter.setView({ center: [0.5, 0.5], scale: 0.2 }, { durationMs: 0 });
+    expect(tiny).toEqual({
+      ok: true,
+      view: { center: [0.5, 0.5], scale: 1 },
+      applied: true,
+    });
+  });
+
+  it("reports unknown/invalid views and a destroyed adapter without throwing", async () => {
+    const harness = await mounted();
+    expect(harness.adapter.setView("nope", { durationMs: 0 })).toMatchObject({
+      ok: false,
+      code: "unknown_view",
+    });
+    expect(
+      harness.adapter.setView({ center: [0.5], scale: 1 } as never, { durationMs: 0 }),
+    ).toMatchObject({ ok: false, code: "invalid_view" });
+    expect(harness.adapter.getDiagnostics().view.current).toEqual({
+      center: [0.5, 0.5],
+      scale: 1,
+    });
+
+    harness.adapter.destroy();
+    expect(harness.adapter.setView("face", { durationMs: 0 })).toMatchObject({
+      ok: false,
+      code: "destroyed",
+    });
+  });
+
+  it("handles a non-square artboard and reports gesture metrics", async () => {
+    const harness = await mounted();
+    // 1024x1536 portrait artboard on the 640x480 canvas.
+    const artboard = harness.runtime.files[0]!.artboards[0]!;
+    (artboard as unknown as { bounds: unknown }).bounds = {
+      minX: 0,
+      minY: 0,
+      maxX: 1024,
+      maxY: 1536,
+    };
+    harness.adapter.setView({ center: [0.5, 0.2], scale: 2 }, { durationMs: 0 });
+    harness.adapter.update(NEUTRAL, 0);
+    const call = lastAlignFrame(harness.runtime);
+    // contain: s0 = min(640/1024, 480/1536) = 0.3125 -> fitted 320x480
+    // focus offset: x 0, y 480*(0.2-0.5) = -144; frame 1280x960 centred at 320,240
+    expect(call.frame.minX).toBeCloseTo(320 - 640, 9);
+    expect(call.frame.maxX).toBeCloseTo(320 + 640, 9);
+    expect(call.frame.minY).toBeCloseTo(240 - 480 - 2 * -144, 9);
+    expect(call.frame.maxY).toBeCloseTo(240 + 480 - 2 * -144, 9);
+
+    const metrics = harness.adapter.getViewMetrics();
+    expect(metrics?.viewport).toEqual({ width: 640, height: 480 });
+    expect(metrics?.content.width).toBeCloseTo(320, 9);
+    expect(metrics?.content.height).toBeCloseTo(480, 9);
+  });
+
+  it("re-resolves a named view from the new manifest on appearance swap", async () => {
+    const harness = await mounted({ manifest: VIEW_MANIFEST });
+    harness.adapter.setView("face", { durationMs: 0 });
+    expect(harness.adapter.getDiagnostics().view.name).toBe("face");
+    await harness.adapter.loadAppearance({
+      ...VIEW_MANIFEST,
+      manifest: {
+        ...AUTHORED,
+        views: { face: { center: [0.6, 0.2], scale: 3 } },
+      },
+    } as never);
+    expect(harness.adapter.getDiagnostics().view.current).toEqual({
+      center: [0.6, 0.2],
+      scale: 3,
+    });
+  });
+});

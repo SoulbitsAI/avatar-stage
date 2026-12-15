@@ -50,6 +50,7 @@ import {
 } from "./player.js";
 import type { AvatarStageState } from "../../reducer.js";
 import type { Viseme } from "../../viseme.js";
+import type { ViewApplyOptions, ViewApplyResult, ViewTarget } from "../../view.js";
 
 /** Variant-owned options hosts may pass through `createStage({adapterOptions})`. */
 export interface SheetAdapterOptions {
@@ -205,6 +206,24 @@ export class SheetAdapter implements StageAdapter {
   /** The sheet has no mouth channel: clips carry their own baked animation. */
   setSpeaking(_viseme: Viseme | null, _amplitude: number): void {
     this.player.setSpeaking();
+  }
+
+  /**
+   * Views are **explicitly unsupported** on the sheet adapter: its media are
+   * HTML `<img>`/`<video>` layers positioned with `object-fit: cover` inside a
+   * DOM container, so there is no artboard coordinate space to anchor a
+   * normalised `center` on (the surface factory contracts carry no intrinsic
+   * media size or crop rect), and CSS-upscaling raster clips would only
+   * soften them. The stage still tracks/announces the view (state + telemetry)
+   * for every adapter alike; the sheet just cannot render it.
+   */
+  setView(_view: ViewTarget, _options: ViewApplyOptions = {}): ViewApplyResult {
+    return {
+      ok: false,
+      code: "unsupported",
+      reason:
+        "sheet surfaces are DOM <img>/<video> layers with object-fit: cover; no artboard coordinate space or intrinsic media geometry to anchor a view transform",
+    };
   }
 
   loadAppearance(manifest: AppearanceManifest): void {

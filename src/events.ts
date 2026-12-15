@@ -25,6 +25,8 @@
 /** Bridge protocol version carried by every bridge envelope (`{v: 1}`). */
 export const BRIDGE_ENVELOPE_VERSION = 1 as const;
 
+import type { ViewPreset } from "./view.js";
+
 /**
  * Engine event type strings, copied verbatim from `events/events.go`.
  *
@@ -75,6 +77,8 @@ export const STAGE_LOCAL_EVENT_TYPE = {
   HOST_VISEME: "host/viseme",
   /** Host audio playback lifecycle (playback start/end of the TTS utterance). */
   HOST_PLAYBACK: "host/playback",
+  /** Stage-local view selection: named preset / explicit geometry / gesture (0.2.0). */
+  VIEW_CHANGE: "view_change",
 } as const;
 
 export type StageLocalEventType =
@@ -395,6 +399,38 @@ export interface HostPlaybackEvent extends StageEventBase {
   };
 }
 
+/**
+ * `view_change` (stage-local) — select the stage view (0.2.0).
+ *
+ * Explicit-set / hold semantics, mirroring `stance_key` on
+ * `AI_EXPRESSION_UPDATE`:
+ *   - `view` omitted (`undefined`)  -> hold: nothing changes (override included);
+ *   - `view: null` or `""`         -> clear to the default `body` view (override off);
+ *   - `view: "<name>"` / geometry  -> explicitly set (resolved against the
+ *     manifest `views`; the reducer falls back to the built-in defaults).
+ *
+ * `source` defaults to `"host"`; `override` defaults to true for explicit
+ * selections (`gesture`/`host`) and false for `auto`/`default` — an explicit
+ * view (a pinch, double-tap or host command) wins over auto-zoom until the
+ * next speaking or strong-expression event clears the override in the
+ * reducer. Pass `override: false` to hand the view back to auto-zoom.
+ * `durationMs` is a hint for the stage's easing (0 = snap); the reducer itself
+ * never times it.
+ */
+export interface ViewChangePayload {
+  view?: string | ViewPreset | null;
+  /** Optional recorded name (set by the stage when resolving a named preset). */
+  name?: string | null;
+  source?: "default" | "auto" | "gesture" | "host";
+  override?: boolean;
+  durationMs?: number;
+}
+
+export interface ViewChangeEvent extends StageEventBase {
+  type: "view_change";
+  payload?: ViewChangePayload;
+}
+
 /** Every event the stage reducer consumes or the stage emits toward the engine. */
 export type StageEvent =
   | AiExpressionUpdateEvent
@@ -409,7 +445,8 @@ export type StageEvent =
   | AvatarPresenceRejectedEvent
   | SnapshotEvent
   | HostVisemeEvent
-  | HostPlaybackEvent;
+  | HostPlaybackEvent
+  | ViewChangeEvent;
 
 export type StageEventType = StageEvent["type"];
 
@@ -432,6 +469,7 @@ export const STAGE_EVENT_TYPES: readonly StageEventType[] = [
   STAGE_LOCAL_EVENT_TYPE.SNAPSHOT,
   STAGE_LOCAL_EVENT_TYPE.HOST_VISEME,
   STAGE_LOCAL_EVENT_TYPE.HOST_PLAYBACK,
+  STAGE_LOCAL_EVENT_TYPE.VIEW_CHANGE,
 ];
 
 /** Narrowing helper: is this string one of the stage's event types? */

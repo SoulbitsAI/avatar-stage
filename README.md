@@ -53,6 +53,14 @@ interface AvatarStageState {
   lastEventAt: number | null;   // host-clock ms
   warnings: StageWarning[];     // deduplicated by (code, detail)
   vocabulary: { set; pluginId; expressions; stances; mergeNote } | null;
+  // 0.2.0 — zoom/view state (see §5):
+  view: {
+    current: { center: [number, number]; scale: number };  // eased, at rest == target
+    target: { center: [number, number]; scale: number };
+    name: string | null;        // "body" | "face" | declared view name | null (custom geometry)
+    source: "default" | "auto" | "gesture" | "host";
+    override: boolean;          // user/explicit gesture view holds against auto-zoom
+  };
 }
 ```
 
@@ -81,6 +89,8 @@ interface StageAdapter {
   setSpeaking(viseme: Viseme | null, amplitude: number): void; // mouth — always last
   loadAppearance(manifest: AppearanceManifest): void | Promise<void>;
   transition(state, { crossfadeMs, reason }): void;
+  setView(view: string | { center, scale }, { durationMs }): ViewApplyResult; // 0.2.0
+  getViewMetrics?(): ViewMetrics | null;     // optional gesture geometry
   destroy(): void;
 }
 ```
@@ -242,7 +252,100 @@ Consumed engine events (values copied verbatim from `events/events.go`):
 
 Also typed (outbound, for the register handshake): `AVATAR_V1_REGISTER_EXPRESSIONS`,
 `AVATAR_V1_REGISTER_STANCES`. Stage-local events: `stage/snapshot`,
-`host/viseme`, `host/playback`.
+`host/viseme`, `host/playback`, `view_change` (0.2.0).
+
+### 5. Views / zoom — `src/view.ts`, `src/gestures.ts` (0.2.0)
+
+The same **view contract** for every adapter and host. Full-body is the default
+view; the stage zooms in to the face while the character speaks or reacts
+strongly and eases back out when idle; pinch, pan and double-tap are always
+available and override automatic zoom until the next activity.
+
+**Manifest grammar** (`views`, optional — unknown fields still tolerated; a
+manifest without `views` parses with the defaults, so 0.1.3 appearances render
+identically at rest):
+
+```json
+{
+  "views": {
+    "body": { "center": [0.5, 0.5], "scale": 1.0 },
+    "face": { "center": [0.5, 0.17], "scale": 2.4 }
+  }
+}
+```
+
+`center` is a normalised artboard point (0–1 from the top-left), `scale` is
+magnification relative to the whole-artboard fit (`1` = entire artboard
+visible). Defaults when undeclared: `body` = `{[0.5, 0.5], 1}`; `face` =
+`{[0.5, 0.22], 2}`, or derived from `anchors.face` / `anchors.head`
+(`[x, y]` or `{center|x,y, scale?}`) when present. Extra named presets are
+kept. Malformed entries are skipped with a `malformed_view` manifest warning.
+
+**Adapter transform** — every adapter implements
+`setView(target: string | {center, scale}, { durationMs })` returning
+`{ ok: true, view }` or `{ ok: false, code, reason }`:
+
+- **Rive**: resolves named views against the manifest `views`, clamps explicit
+  geometry (`scale` 1–4, `center` 0–1), eases over `durationMs` in `update()`'s
+  `dt`, and applies the transform **inside the alignment step**
+  (`viewFrameForAlign()` transforms the frame passed to `renderer.align`, the
+  runtime's contain/cover/fill math stays intact). `getViewMetrics()` exposes
+  the fitted geometry for gestures.
+- **Sheet**: explicitly **unsupported** (`{ ok: false, code: "unsupported",
+  reason }`) — its surfaces are DOM `<img>/<video>` layers with
+  `object-fit: cover`; there is no artboard coordinate space to anchor a view.
+- A future VRM/3D adapter implements the same `setView` (camera/framing) and
+  can use the shared `viewFrameForAlign`-style contract.
+
+**State + event** — `state.view` carries `current` (eased) and `target`.
+Stage-local event `view_change`:
+
+```ts
+stage.dispatch({
+  type: "view_change",
+  payload: { view: "face" },                     // or {center, scale}; omitted = hold
+});
+stage.setView("face", { durationMs: 500 });       // convenience (source: "host")
+// view: null | "" clears to the default body view.
+```
+
+Reducer semantics mirror `stance_key`: explicit set holds; omitted `view`
+holds; `null`/`""` clears to `body`. `source` is `default | auto | gesture |
+host`. `override` defaults to true for explicit selections (`gesture`/`host`)
+and false for `auto`/`default`; a speaking start or a strong (non-neutral)
+expression key change clears it. Unknown names / bad geometry hold with
+`unknown_view` / `invalid_view` warnings. `toWireState()` projects `view`
+(additive field; envelope stays `v: 1`).
+
+**Auto-zoom selector** — pure function `selectAutoView(input, options)` with a
+unit-tested truth table (speaking → `face`; non-neutral expression change →
+`face` for the hold; within hold → `face`; otherwise `body`; `override` →
+no automatic change):
+
+```ts
+import { selectAutoView } from "@soulbitsai/avatar-stage";
+selectAutoView({
+  speaking: false, expressionKey: "joy", expressionChanged: true,
+  lastActivityAt: null, now: 1000, override: false,
+});
+// => { view: "face", reason: "reaction", active: true, remainingHoldMs: 1200 }
+```
+
+Defaults: ease **500 ms** (`viewTransitionMs` / `autoZoom.transitionMs`),
+hold **1200 ms** (`autoZoom.holdMs`). `createStage({ autoZoom: false })`
+disables automatic changes; `autoZoom: { faceView, bodyView, neutralKey }`
+tunes it. An in-flight transition is never restarted unless the target changes.
+
+**Gestures** (WebView bootstrap / desktop host): `attachViewGestures(element,
+stage, options)` attaches pointer handlers for pinch-to-zoom + pan (continuous
+`center`/`scale`), double-tap toggles `face` ↔ `body`; scale is clamped to
+`[1, 4]` (configurable `maxScale`), centre stays inside the artboard, pan is
+active only while zoomed. It sets `touch-action: none` and calls
+`preventDefault()` so the page never scrolls, and it only emits `view_change`
+events (which ride the STATE channel's ordered FIFO queue — bridge event
+ordering is untouched).
+
+Normative details: [`docs/view-contract.md`](./docs/view-contract.md).
 
 ## Mode contract
 
@@ -350,6 +453,22 @@ be required. Before the first publish the operator has to create/hold the
 `@soulbitsai` npm scope and add the `NPM_TOKEN` repository secret. Provenance
 (`--provenance`) can be enabled afterwards; it is intentionally not on while the
 wiring is pending.
+
+## Version history
+
+- **0.2.0** — view contract: manifest `views` grammar (defaults `body`/`face`,
+  `anchors` derivation, backwards compatible with manifests without `views`),
+  `StageAdapter.setView` + Rive align-frame transform + sheet explicit
+  `unsupported`, pure auto-zoom selector (`selectAutoView`), state `view`
+  (current/target), `view_change` event, `Stage.setView`/`getViews`,
+  `attachViewGestures` (pinch/pan/double-tap, no page scroll, ordered
+  `view_change` events), `toWireState().view`, `setViewCurrent()`. Fix:
+  `parseKeyList()` treats the JSON literal `null` as "not set" (no more false
+  `malformed_stance_keys` warning for the engine's default `stance_keys_json`).
+- **0.1.3** — bridge STATE-channel FIFO ordering; default stage clock is
+  `Date.now()` (host clock domain).
+- **0.1.2** — Rive state-machine inputs through `asBool()`/`asNumber()` and
+  triggers through `asTrigger().fire()` on `@rive-app/canvas-advanced@2.54.0`.
 
 ## License
 

@@ -17,9 +17,20 @@
  *   },
  *   "visemes": { "aa": "mouth_aa", "MB": "mouth_MB" },
  *   "stances": { "bow": { "input": "is_bowing", "value": true } },
- *   "triggers": { "speaking": "on_speak", "listening": "on_listen" }
+ *   "triggers": { "speaking": "on_speak", "listening": "on_listen" },
+ *   "views": {
+ *     "body": { "center": [0.5, 0.5], "scale": 1.0 },
+ *     "face": { "center": [0.5, 0.17], "scale": 2.4 }
+ *   }
  * }
  * ```
+ *
+ * `views` (0.2.0) is the shared view contract grammar (`docs/view-contract.md`):
+ * normalised artboard focus point + magnification relative to the whole-artboard
+ * fit. Missing declared presets fall back to the defaults `body`
+ * `{[0.5,0.5], 1}` / `face` `{[0.5,0.22], 2}` (the latter derivable from
+ * `anchors.face` / `anchors.head`); malformed entries become `malformed_view`
+ * warnings. A manifest without `views` behaves exactly as in 0.1.3.
  *
  * ## Tolerance rules
  *
@@ -50,6 +61,11 @@
 import type { AppearanceManifest } from "../../adapter.js";
 import { matchAvailableKey, splitCompoundKey } from "../../keys.js";
 import { normalizeViseme, type Viseme } from "../../viseme.js";
+import {
+  parseViewPresets,
+  resolveViewPresets,
+  type ViewPresets,
+} from "../../view.js";
 
 /** Variant id this adapter renders. */
 export const RIVE_VARIANT = "rive";
@@ -106,6 +122,12 @@ export interface RiveManifest {
   stances: Map<string, RiveInputMapping>;
   /** Activity triggers, each `null` when the manifest does not declare one. */
   triggers: RiveTriggerMap;
+  /**
+   * Resolved view presets (`views` grammar, 0.2.0): always includes `body`
+   * and `face` (defaults, or derived from `anchors`), overlaid with the
+   * declared `views` entries.
+   */
+  views: ViewPresets;
   /** Expression key held when the stage has no selection (never empty). */
   defaultState: string;
   /** The `.riv` source, when one resolved. */
@@ -132,7 +154,8 @@ export type RiveManifestIssueCode =
   | "malformed_viseme"
   | "unknown_viseme"
   | "malformed_stance"
-  | "malformed_trigger";
+  | "malformed_trigger"
+  | "malformed_view";
 
 /** One structured issue. Missing artboard/SM names are warnings, not errors. */
 export interface RiveManifestIssue {
@@ -477,6 +500,19 @@ export function parseRiveManifest(source: unknown): RiveManifest {
   const stances = collectMappings(doc.stances ?? doc.stance_mappings, "stances", issues);
   const triggers = collectTriggers(doc.triggers, issues);
 
+  // View presets (`views`, 0.2.0): tolerant parse + structured issues; a
+  // manifest without `views` gets the documented defaults (0.1.3 behaviour).
+  const viewParse = parseViewPresets(doc.views);
+  for (const viewIssue of viewParse.issues) {
+    issues.push({
+      code: "malformed_view",
+      severity: "warning",
+      path: viewIssue.name === "" ? "views" : `views.${viewIssue.name}`,
+      message: viewIssue.message,
+    });
+  }
+  const views = resolveViewPresets(doc.views, doc.anchors);
+
   const artboard =
     asString(doc.artboard) ?? asString(doc.artboard_name) ?? asString(doc.artboardName);
   const stateMachine =
@@ -536,6 +572,7 @@ export function parseRiveManifest(source: unknown): RiveManifest {
     visemes,
     stances,
     triggers,
+    views,
     defaultState,
     source: resolvedSource,
     issues,

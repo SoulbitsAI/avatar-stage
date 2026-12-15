@@ -45,6 +45,7 @@
 
 import type { AppearanceManifest } from "../../adapter.js";
 import { matchAvailableKey, splitCompoundKey } from "../../keys.js";
+import { resolveViewPresets, type ViewPresets } from "../../view.js";
 
 /** Variant id this adapter renders. */
 export const SHEET_VARIANT = "sheet";
@@ -86,6 +87,12 @@ export interface SheetManifest {
   backgroundToken: string | null;
   /** Entry lookup. Insertion order is the authored order. */
   entries: Map<string, SheetEntry>;
+  /**
+   * Resolved view presets (`views` grammar, 0.2.0): always includes `body`
+   * and `face` defaults. Parsed for grammar consistency; the sheet adapter
+   * itself reports `setView` as unsupported (no artboard space to anchor on).
+   */
+  views: ViewPresets;
   /** Human-readable parse notes (never thrown). */
   warnings: string[];
   /** The untouched input document for forward compatibility / diagnostics. */
@@ -332,6 +339,22 @@ function findEntriesDocument(source: unknown): { doc: unknown; backgroundToken: 
   return null;
 }
 
+/** Locate the document that carries the shared `views` / `anchors` grammar. */
+function findViewsDocument(source: unknown): Record<string, unknown> {
+  const doc = maybeJson(source);
+  if (!isRecord(doc)) return {};
+  if (doc.views !== undefined || doc.anchors !== undefined) return doc;
+  const nested = maybeJson(doc.manifest);
+  if (isRecord(nested) && (nested.views !== undefined || nested.anchors !== undefined)) {
+    return nested;
+  }
+  const sheet = maybeJson(doc.sheet);
+  if (isRecord(sheet) && (sheet.views !== undefined || sheet.anchors !== undefined)) {
+    return sheet;
+  }
+  return doc;
+}
+
 /**
  * Parse any accepted manifest document. Never throws; malformed entries are
  * skipped and reported through `warnings`.
@@ -355,11 +378,13 @@ export function parseSheetManifest(source: unknown): SheetManifest {
   }
 
   const object = isRecord(doc) ? doc : {};
+  const viewsDoc = findViewsDocument(doc);
   return {
     id: asString(object.id) ?? null,
     libraryItemId: asString(object.library_item_id) ?? null,
     backgroundToken: found?.backgroundToken ?? null,
     entries: map,
+    views: resolveViewPresets(viewsDoc.views, viewsDoc.anchors),
     warnings,
     raw: source,
   };

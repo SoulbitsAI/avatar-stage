@@ -471,4 +471,271 @@ describe("parseKeyList", () => {
     expect(parseKeyList("nope")).toBeNull();
     expect(parseKeyList('{"a":1}')).toBeNull();
   });
+
+  it("treats the JSON literal null as not set (engine default stance_keys_json)", () => {
+    expect(parseKeyList("null")).toEqual([]);
+    expect(parseKeyList("  null  ")).toEqual([]);
+    expect(parseKeyList("[]")).toEqual([]);
+  });
+});
+
+describe("view state and view_change (0.2.0)", () => {
+  it("starts at the default body view", () => {
+    expect(initial().view).toEqual({
+      current: { center: [0.5, 0.5], scale: 1 },
+      target: { center: [0.5, 0.5], scale: 1 },
+      name: "body",
+      source: "default",
+      override: false,
+    });
+  });
+
+  it("explicitly sets a named view (built-in) with hold semantics", () => {
+    const face = reduce(initial(), {
+      type: "view_change",
+      payload: { view: "face" },
+      t: 10,
+    });
+    expect(face.view.name).toBe("face");
+    expect(face.view.target).toEqual({ center: [0.5, 0.22], scale: 2 });
+    expect(face.view.source).toBe("host");
+    // Explicit host selection holds like a gesture override by default.
+    expect(face.view.override).toBe(true);
+    expect(face.lastEventAt).toBe(10);
+
+    // Omitted view holds (nothing changes, not even override).
+    const held = reduce(face, { type: "view_change", payload: {}, t: 11 });
+    expect(held.view).toEqual(face.view);
+    expect(held.lastEventAt).toBe(11);
+    const noPayload = reduce(face, { type: "view_change", t: 12 });
+    expect(noPayload.view).toEqual(face.view);
+  });
+
+  it("accepts explicit geometry with a recorded name and clamps it", () => {
+    const state = reduce(initial(), {
+      type: "view_change",
+      payload: {
+        view: { center: [-2, 3], scale: 9 },
+        name: "custom",
+        source: "host",
+        override: true,
+      },
+      t: 1,
+    });
+    expect(state.view).toEqual({
+      current: { center: [0.5, 0.5], scale: 1 },
+      target: { center: [0, 1], scale: 4 },
+      name: "custom",
+      source: "host",
+      override: true,
+    });
+  });
+
+  it("clears to the default body view on null or empty view", () => {
+    const face = reduce(initial(), {
+      type: "view_change",
+      payload: { view: "face", source: "gesture", override: true },
+      t: 1,
+    });
+    const clearedNull = reduce(face, { type: "view_change", payload: { view: null }, t: 2 });
+    expect(clearedNull.view.name).toBe("body");
+    expect(clearedNull.view.target).toEqual({ center: [0.5, 0.5], scale: 1 });
+    expect(clearedNull.view.override).toBe(false);
+    expect(clearedNull.view.source).toBe("default");
+
+    const clearedEmpty = reduce(face, { type: "view_change", payload: { view: "" }, t: 3 });
+    expect(clearedEmpty.view.name).toBe("body");
+    expect(clearedEmpty.view.override).toBe(false);
+  });
+
+  it("defaults override to true for explicit sources and false for auto/default", () => {
+    const gesture = reduce(initial(), {
+      type: "view_change",
+      payload: { view: "face", source: "gesture" },
+      t: 1,
+    });
+    expect(gesture.view.override).toBe(true);
+    const host = reduce(initial(), {
+      type: "view_change",
+      payload: { view: "face", source: "host" },
+      t: 1,
+    });
+    expect(host.view.override).toBe(true);
+    const auto = reduce(initial(), {
+      type: "view_change",
+      payload: { view: "face", source: "auto" },
+      t: 1,
+    });
+    expect(auto.view.override).toBe(false);
+    const explicitFalse = reduce(initial(), {
+      type: "view_change",
+      payload: { view: "face", source: "host", override: false },
+      t: 1,
+    });
+    expect(explicitFalse.view.override).toBe(false);
+  });
+
+  it("holds with a warning for unknown names and invalid geometry", () => {
+    const unknown = reduce(initial(), {
+      type: "view_change",
+      payload: { view: "nope" },
+      t: 1,
+    });
+    expect(unknown.view).toEqual(initial().view);
+    expect(codes(unknown)).toEqual(["unknown_view"]);
+    expect(unknown.warnings[0]?.detail).toBe("nope");
+
+    const invalid = reduce(initial(), {
+      type: "view_change",
+      payload: { view: { center: [0.5], scale: 2 } as never },
+      t: 2,
+    });
+    expect(invalid.view).toEqual(initial().view);
+    expect(codes(invalid)).toEqual(["invalid_view"]);
+  });
+
+  it("is idempotent per view_change event (replay convergence)", () => {
+    const event: StageEvent = {
+      type: "view_change",
+      payload: { view: "face", source: "gesture", override: true },
+      t: 5,
+    };
+    const once = reduce(initial(), event);
+    expect(reduce(once, event)).toEqual(once);
+  });
+
+  it("clears a gesture override when speaking opens (not when it stops)", () => {
+    const gesture = reduce(initial(), {
+      type: "view_change",
+      payload: { view: { center: [0.3, 0.4], scale: 2.5 }, source: "gesture" },
+      t: 1,
+    });
+    expect(gesture.view.override).toBe(true);
+
+    // Speaking already active -> a further utterance does not clear override.
+    const active = reduce(initial(), {
+      type: "host/playback",
+      payload: { active: true },
+      t: 1,
+    });
+    const gestureDuringSpeech = reduce(active, {
+      type: "view_change",
+      payload: { view: { center: [0.3, 0.4], scale: 2.5 }, source: "gesture" },
+      t: 2,
+    });
+    const edited = reduce(gestureDuringSpeech, {
+      type: "ENTITY_UTTERANCE",
+      payload: entityUtterance,
+      t: 3,
+    });
+    expect(edited.view.override).toBe(true);
+
+    // Stopping does not clear the override either.
+    const stopped = reduce(gestureDuringSpeech, {
+      type: "host/playback",
+      payload: { active: false },
+      t: 4,
+    });
+    expect(stopped.view.override).toBe(true);
+
+    // Opening speech clears it.
+    const speaking = reduce(gesture, {
+      type: "ENTITY_UTTERANCE",
+      payload: entityUtterance,
+      t: 5,
+    });
+    expect(speaking.view.override).toBe(false);
+    expect(speaking.view.target).toEqual({ center: [0.3, 0.4], scale: 2.5 });
+
+    const playback = reduce(gesture, {
+      type: "host/playback",
+      payload: { active: true },
+      t: 6,
+    });
+    expect(playback.view.override).toBe(false);
+  });
+
+  it("clears a gesture override on a strong expression change only", () => {
+    const gesture = reduce(initial(), {
+      type: "view_change",
+      payload: { view: { center: [0.3, 0.4], scale: 2.5 }, source: "gesture" },
+      t: 1,
+    });
+    const expression = (key: string): AvatarStageState =>
+      reduce(gesture, {
+        type: "AI_EXPRESSION_UPDATE",
+        payload: {
+          entity_id: ENTITY,
+          emotional_state: "x",
+          facial_expression: "x",
+          expression_key: key,
+        },
+        t: 2,
+      });
+
+    // Change to neutral is not strong.
+    expect(expression("neutral").view.override).toBe(true);
+    // Change to a non-neutral key is strong: override cleared.
+    const strong = expression("joy");
+    expect(strong.view.override).toBe(false);
+    expect(strong.view.target).toEqual({ center: [0.3, 0.4], scale: 2.5 });
+
+    // A repeated identical non-neutral key is not a change.
+    const repeated = reduce(strong, {
+      type: "view_change",
+      payload: { view: { center: [0.3, 0.4], scale: 2.5 }, source: "gesture" },
+      t: 3,
+    });
+    const sameKey = reduce(repeated, {
+      type: "AI_EXPRESSION_UPDATE",
+      payload: {
+        entity_id: ENTITY,
+        emotional_state: "x",
+        facial_expression: "x",
+        expression_key: "joy",
+      },
+      t: 4,
+    });
+    expect(sameKey.view.override).toBe(true);
+  });
+});
+
+describe("unset stance_keys_json (null sentinel fix)", () => {
+  it("does not warn malformed_stance_keys for the literal null default", () => {
+    const snapshot = {
+      ...avatarStateSnapshot,
+      active_appearance: {
+        ...avatarStateSnapshot.active_appearance!,
+        expression_keys_json: "null",
+        stance_keys_json: "null",
+      },
+    };
+    const state = reduce(initial(), { type: "stage/snapshot", payload: snapshot, t: 1 });
+    expect(codes(state)).toEqual([]);
+    expect(state.appearance?.expressionKeys).toEqual([]);
+    expect(state.appearance?.stanceKeys).toEqual([]);
+  });
+
+  it("does not warn for an empty stance_keys_json, but still warns malformed JSON", () => {
+    const emptySnapshot = {
+      ...avatarStateSnapshot,
+      active_appearance: {
+        ...avatarStateSnapshot.active_appearance!,
+        stance_keys_json: "",
+      },
+    };
+    expect(codes(reduce(initial(), { type: "stage/snapshot", payload: emptySnapshot, t: 1 }))).toEqual(
+      [],
+    );
+
+    const broken = {
+      ...avatarStateSnapshot,
+      active_appearance: {
+        ...avatarStateSnapshot.active_appearance!,
+        stance_keys_json: "{not json",
+      },
+    };
+    const state = reduce(initial(), { type: "stage/snapshot", payload: broken, t: 1 });
+    expect(codes(state)).toEqual(["malformed_stance_keys"]);
+  });
 });

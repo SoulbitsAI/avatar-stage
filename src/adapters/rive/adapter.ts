@@ -75,6 +75,28 @@ import {
   type RiveMappingResolution,
 } from "./manifest.js";
 import {
+  VIEW_BODY_NAME,
+  VIEW_DEFAULTS,
+  VIEW_SCALE_LIMITS,
+  clampViewPreset,
+  cloneViewPreset,
+  fitContentSize,
+  resolveViewPresets,
+  resolveViewTarget,
+  startViewTransition,
+  stepViewTransition,
+  viewFitKind,
+  viewFrameForAlign,
+  viewsEqual,
+  type ViewApplyOptions,
+  type ViewApplyResult,
+  type ViewMetrics,
+  type ViewPreset,
+  type ViewPresets,
+  type ViewTarget,
+  type ViewTransition,
+} from "../../view.js";
+import {
   RiveRuntimeLoadError,
   loadRiveRuntime,
   type RiveAabb,
@@ -184,6 +206,10 @@ export interface RiveAdapterDiagnostics {
   visemeWrites: number;
   triggerFires: number;
   renderFrames: number;
+  /** Current eased view geometry, target and active preset name (0.2.0). */
+  view: { current: ViewPreset; target: ViewPreset; name: string | null };
+  /** How many `setView` calls were accepted since construction. */
+  viewSets: number;
   issues: RiveManifestIssue[];
 }
 
@@ -215,6 +241,7 @@ function clamp01(value: unknown): number {
   if (value > 1) return 1;
   return value;
 }
+
 
 function isCanvasLike(target: unknown): boolean {
   return (
@@ -296,6 +323,12 @@ export class RiveAdapter implements StageAdapter {
   private expressionKey: string | null = null;
   private stanceKey: string | null = null;
   private lastViseme: Viseme | null = null;
+  private viewPresets: ViewPresets = resolveViewPresets();
+  private viewCurrent: ViewPreset = cloneViewPreset(VIEW_DEFAULTS.body);
+  private viewTarget: ViewPreset = cloneViewPreset(VIEW_DEFAULTS.body);
+  private viewName: string | null = VIEW_BODY_NAME;
+  private viewTransition: ViewTransition | null = null;
+  private viewSets = 0;
   private lastAmplitude = 0;
   private lastSpeaking = false;
   private lastListening = false;
@@ -349,6 +382,7 @@ export class RiveAdapter implements StageAdapter {
     this.state = state;
     this.applyStateInputs(state);
     this.fireActivityTriggers(state);
+    this.advanceView(dtMs);
     if (!this.session) return;
     this.renderFrame(Math.max(0, dtMs) / 1000);
   }
@@ -403,6 +437,7 @@ export class RiveAdapter implements StageAdapter {
     if (this.destroyed) return;
     const parsed = parseRiveManifest(manifest);
     this.manifest = parsed;
+    this.viewPresets = parsed.views;
     for (const issue of parsed.issues) {
       this.log(`rive: ${issue.severity} (${issue.code}): ${issue.message}`);
     }
@@ -411,6 +446,18 @@ export class RiveAdapter implements StageAdapter {
     this.bytesPromise = null;
     this.expressionKey = null;
     this.stanceKey = null;
+
+    // A named view follows the new manifest's preset table; explicit
+    // geometry stays as requested. Snaps on appearance swap (the stage sends
+    // the authoritative target right after loading anyway).
+    if (this.viewName) {
+      const resolved = resolveViewTarget(this.viewPresets, this.viewName);
+      if (resolved) {
+        this.viewTarget = resolved;
+        this.viewCurrent = cloneViewPreset(resolved);
+        this.viewTransition = null;
+      }
+    }
 
     const source = parsed.source;
     if (!source) {
@@ -432,6 +479,88 @@ export class RiveAdapter implements StageAdapter {
     this.state = state;
     this.applyStateInputs(state);
     this.fireActivityTriggers(state);
+  }
+
+  /**
+   * The view transform (0.2.0). A named view resolves against the manifest
+   * `views` (defaults `body`/`face` when undeclared); explicit geometry is
+   * clamped to scale `[1, 4]` and centre `[0, 1]`. The transform is applied
+   * inside the alignment step (`viewFrameForAlign` + the runtime's own
+   * `renderer.align`), so the fit math stays the runtime's. Transitions ease
+   * out over `durationMs`, advanced by `update()`'s `dtMs`. An identical
+   * in-flight target is not restarted.
+   */
+  setView(view: ViewTarget, options: ViewApplyOptions = {}): ViewApplyResult {
+    if (this.destroyed) {
+      return { ok: false, code: "destroyed", reason: "rive adapter was destroyed" };
+    }
+    let target: ViewPreset | null;
+    let name: string | null;
+    if (typeof view === "string") {
+      const trimmed = view.trim();
+      target = resolveViewTarget(this.viewPresets, trimmed);
+      if (!target) {
+        return { ok: false, code: "unknown_view", reason: `unknown view "${trimmed}"` };
+      }
+      name = trimmed;
+    } else {
+      const parsed = resolveViewTarget({}, view);
+      if (!parsed) {
+        return {
+          ok: false,
+          code: "invalid_view",
+          reason: "view needs center:[x,y] and scale > 0",
+        };
+      }
+      target = clampViewPreset(parsed, { maxScale: VIEW_SCALE_LIMITS.max });
+      name = null;
+    }
+    const durationMs =
+      typeof options.durationMs === "number" && Number.isFinite(options.durationMs)
+        ? Math.max(0, options.durationMs)
+        : 0;
+    const sameTarget =
+      this.viewTransition !== null && viewsEqual(this.viewTarget, target);
+    this.viewName = name;
+    this.viewTarget = cloneViewPreset(target);
+    this.viewSets += 1;
+    if (sameTarget) {
+      // Same target already in flight: keep easing (never restart/jump).
+      return { ok: true, view: cloneViewPreset(target), applied: true };
+    }
+    if (durationMs <= 0 || viewsEqual(this.viewCurrent, target)) {
+      this.viewCurrent = cloneViewPreset(target);
+      this.viewTransition = null;
+    } else {
+      this.viewTransition = startViewTransition(this.viewCurrent, target, durationMs);
+    }
+    return { ok: true, view: cloneViewPreset(target), applied: true };
+  }
+
+  /** Fitted geometry for gesture math (CSS px; uses the configured DPR). */
+  getViewMetrics(): ViewMetrics | null {
+    if (this.destroyed || !this.session) return null;
+    const artboard = this.session.artboard;
+    const bounds = artboard.bounds ?? { minX: 0, minY: 0, maxX: 0, maxY: 0 };
+    const frame = this.canvasFrame(artboard);
+    const dpr = this.devicePixelRatio > 0 ? this.devicePixelRatio : 1;
+    const viewportWidth = (frame.maxX - frame.minX) / dpr;
+    const viewportHeight = (frame.maxY - frame.minY) / dpr;
+    const contentWidth = Math.max(0, bounds.maxX - bounds.minX);
+    const contentHeight = Math.max(0, bounds.maxY - bounds.minY);
+    if (!(viewportWidth > 0) || !(viewportHeight > 0) || !(contentWidth > 0) || !(contentHeight > 0)) {
+      return null;
+    }
+    const fit = viewFitKind(this.fitName);
+    const content = fitContentSize(
+      { width: viewportWidth, height: viewportHeight },
+      { width: contentWidth, height: contentHeight },
+      fit,
+    );
+    return {
+      viewport: { width: viewportWidth, height: viewportHeight },
+      content,
+    };
   }
 
   destroy(): void {
@@ -478,6 +607,12 @@ export class RiveAdapter implements StageAdapter {
       visemeWrites: this.visemeWrites,
       triggerFires: this.triggerFires,
       renderFrames: this.renderFrames,
+      view: {
+        current: cloneViewPreset(this.viewCurrent),
+        target: cloneViewPreset(this.viewTarget),
+        name: this.viewName,
+      },
+      viewSets: this.viewSets,
       issues: this.manifest ? [...this.manifest.issues] : [],
     };
   }
@@ -924,6 +1059,15 @@ export class RiveAdapter implements StageAdapter {
   // rendering
   // -------------------------------------------------------------------------
 
+  private advanceView(dtMs: number): void {
+    if (!this.viewTransition) return;
+    const stepped = stepViewTransition(this.viewTransition, dtMs);
+    this.viewTransition = stepped.transition;
+    if (stepped.view) {
+      this.viewCurrent = stepped.view;
+    }
+  }
+
   private renderFrame(dtSeconds: number): void {
     const session = this.session;
     if (!session) return;
@@ -932,11 +1076,21 @@ export class RiveAdapter implements StageAdapter {
     const fit = runtime?.Fit?.[this.fitName] ?? runtime?.Fit?.contain ?? 0;
     const alignment =
       runtime?.Alignment?.[this.alignmentName] ?? runtime?.Alignment?.center ?? {};
+    const frame = this.canvasFrame(artboard);
+    const bounds = artboard.bounds ?? { minX: 0, minY: 0, maxX: 0, maxY: 0 };
+    // The view transform is a transform of the align *frame*: the runtime's
+    // own contain/cover/fill math still runs untouched inside `align()`.
+    const viewFrame = viewFrameForAlign(
+      frame,
+      bounds,
+      this.viewCurrent,
+      viewFitKind(this.fitName),
+    );
     try {
       if (typeof renderer.beginFrame === "function") renderer.beginFrame(true);
       else renderer.clear?.();
       renderer.save();
-      renderer.align(fit, alignment, this.canvasFrame(artboard), artboard.bounds);
+      renderer.align(fit, alignment, viewFrame, artboard.bounds);
       stateMachine?.advance(dtSeconds);
       artboard.advance(dtSeconds);
       artboard.draw(renderer);

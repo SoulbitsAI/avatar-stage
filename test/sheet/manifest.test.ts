@@ -378,3 +378,30 @@ describe("plugin-namespaced keys (open question #13)", () => {
     });
   });
 });
+
+describe("sheet manifest views grammar (0.2.0)", () => {
+  it("defaults to body/face when a manifest declares no views", () => {
+    const manifest = parseSheetManifest(authored);
+    expect(manifest.views).toEqual({
+      body: { center: [0.5, 0.5], scale: 1 },
+      face: { center: [0.5, 0.22], scale: 2 },
+    });
+  });
+
+  it("parses declared views from the authored and nested manifest documents", () => {
+    const authoredViews = parseSheetManifest({
+      ...authored,
+      views: { face: { center: [0.5, 0.15], scale: 2.2 } },
+    });
+    expect(authoredViews.views.face).toEqual({ center: [0.5, 0.15], scale: 2.2 });
+
+    const nested = parseSheetManifest({
+      variant: "sheet",
+      manifest: {
+        entries: authored.entries,
+        views: { face: { center: [0.5, 0.12], scale: 2.6 } },
+      },
+    });
+    expect(nested.views.face).toEqual({ center: [0.5, 0.12], scale: 2.6 });
+  });
+});

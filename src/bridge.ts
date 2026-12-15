@@ -27,6 +27,7 @@ import {
 } from "./events.js";
 import type { AvatarStageState } from "./reducer.js";
 import type { Viseme } from "./viseme.js";
+import type { ViewPreset, ViewSource } from "./view.js";
 
 /** Envelope discriminator values. */
 export const BRIDGE_MESSAGE_TYPE = {
@@ -76,6 +77,14 @@ export interface WireStageState {
   thinking: boolean;
   last_event_at: number | null;
   warnings: number;
+  /** View projection (0.2.0, additive): eased current + target + override. */
+  view: {
+    current: ViewPreset;
+    target: ViewPreset;
+    name: string | null;
+    source: ViewSource;
+    override: boolean;
+  };
 }
 
 /** `stage/state` — render telemetry. */
@@ -194,6 +203,19 @@ export function toWireState(state: AvatarStageState): WireStageState {
     thinking: state.thinking,
     last_event_at: state.lastEventAt,
     warnings: state.warnings.length,
+    view: {
+      current: {
+        center: [state.view.current.center[0], state.view.current.center[1]],
+        scale: state.view.current.scale,
+      },
+      target: {
+        center: [state.view.target.center[0], state.view.target.center[1]],
+        scale: state.view.target.scale,
+      },
+      name: state.view.name,
+      source: state.view.source,
+      override: state.view.override,
+    },
   };
 }
 
@@ -227,6 +249,10 @@ export function channelOf(envelope: BridgeEnvelope): BridgeChannel {
       case "AI_EXPRESSION_UPDATE":
       case "EXPRESSION_SET":
         return BRIDGE_CHANNEL.EXPRESSION;
+      case STAGE_LOCAL_EVENT_TYPE.VIEW_CHANGE:
+        // Stage-local view events keep FIFO order with the other lifecycle
+        // events (the STATE channel never coalesces — record 3-4).
+        return BRIDGE_CHANNEL.STATE;
       default:
         return BRIDGE_CHANNEL.STATE;
     }

@@ -57,6 +57,8 @@ export {
   type TypingIndicatorEvent,
   type TypingIndicatorPayload,
   type UtterancePayload,
+  type ViewChangeEvent,
+  type ViewChangePayload,
 } from "./events.js";
 
 export {
@@ -66,6 +68,7 @@ export {
   parseKeyList,
   reduce,
   reduceAll,
+  setViewCurrent,
   type AvatarStageState,
   type InitialStateOptions,
   type StageAppearanceState,
@@ -143,6 +146,69 @@ export {
 } from "./adapter.js";
 
 /**
+ * The shared view contract (0.2.0): manifest `views` presets, adapter
+ * `setView` transform math, the pure auto-zoom selector, gesture helpers and
+ * the WebView gesture controller.
+ */
+export {
+  VIEW_BODY_NAME,
+  VIEW_DEFAULTS,
+  VIEW_FACE_NAME,
+  VIEW_HOLD_MS,
+  VIEW_SCALE_LIMITS,
+  VIEW_TRANSITION_MS,
+  clampViewPreset,
+  cloneViewPreset,
+  easeInOutCubic,
+  fitContentSize,
+  lerpViewPreset,
+  panViewBy,
+  parseViewPreset,
+  parseViewPresets,
+  pinchView,
+  resolveViewPresets,
+  resolveViewTarget,
+  sampleViewTransition,
+  screenToViewPoint,
+  selectAutoView,
+  startViewTransition,
+  stepViewTransition,
+  viewFitKind,
+  viewFrameForAlign,
+  viewPointToScreen,
+  viewPresetsEqual,
+  viewTransitionProgress,
+  viewsEqual,
+  type AutoZoomDecision,
+  type AutoZoomInput,
+  type AutoZoomOptions,
+  type AutoZoomReason,
+  type StageViewState,
+  type ViewApplyErrorCode,
+  type ViewApplyOptions,
+  type ViewApplyResult,
+  type ViewBox,
+  type ViewFitKind,
+  type ViewMetrics,
+  type ViewPreset,
+  type ViewPresetIssue,
+  type ViewPresetParseResult,
+  type ViewPresets,
+  type ViewSource,
+  type ViewTarget,
+  type ViewTransition,
+} from "./view.js";
+
+export {
+  attachViewGestures,
+  type GesturePointerLike,
+  type ViewGestureController,
+  type ViewGestureElement,
+  type ViewGestureOptions,
+  type ViewGestureStage,
+} from "./gestures.js";
+
+/**
  * Plugin-key namespace resolution (open question #13): the shared exact-then-
  * namespace match both adapters and hosts use for `plugin:<id>:<key>` keys.
  */
@@ -198,6 +264,7 @@ export {
   type StageErrorCode,
   type StageFetchLike,
   type StageFetchResponse,
+  type StageViewOptions,
 } from "./stage.js";
 
 /**

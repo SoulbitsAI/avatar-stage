@@ -26,11 +26,28 @@ import type { StageEvent } from "./events.js";
 import {
   createInitialState,
   reduce,
+  setViewCurrent,
+  NEUTRAL_EXPRESSION_KEY,
   type AvatarStageState,
   type StageWarning,
 } from "./reducer.js";
 import { STAGE_LOCAL_EVENT_TYPE, type AvatarStateSnapshot } from "./events.js";
 import { normalizeViseme } from "./viseme.js";
+import {
+  VIEW_TRANSITION_MS,
+  cloneViewPreset,
+  resolveViewPresets,
+  selectAutoView,
+  startViewTransition,
+  stepViewTransition,
+  viewsEqual,
+  type AutoZoomOptions,
+  type ViewPreset,
+  type ViewPresets,
+  type ViewSource,
+  type ViewTarget,
+  type ViewTransition,
+} from "./view.js";
 
 /** Error codes `createStage` / `Stage` raise. */
 export type StageErrorCode =
@@ -104,6 +121,24 @@ export interface CreateStageOptions {
   onWarning?: (warning: StageWarning) => void;
   /** Called when the adapter throws during a tick (the loop then stops). */
   onError?: (error: unknown) => void;
+  /**
+   * Auto-zoom selector (0.2.0). Omitted/`true` = enabled with defaults (face
+   * while speaking or reacting strongly, body after the hold); `false`
+   * disables automatic view changes; an object tunes the selector.
+   */
+  autoZoom?: boolean | AutoZoomOptions;
+  /** Ease duration for view transitions (ms). Default 500; reduced motion → 0. */
+  viewTransitionMs?: number;
+}
+
+/** Options for `Stage.setView`. */
+export interface StageViewOptions {
+  /** Easing duration in ms (defaults to the stage's view transition duration). */
+  durationMs?: number;
+  /** Who asked (default `"host"`). */
+  source?: ViewSource;
+  /** Hold as a user override (defaults to `source === "gesture"`). */
+  override?: boolean;
 }
 
 /** The stage handle returned by `createStage`. */
@@ -146,6 +181,14 @@ export interface Stage {
   loadAppearanceUrl(url: string): Promise<AppearanceManifest>;
   /** The manifest currently loaded (null before the first load). */
   getManifest(): AppearanceManifest | null;
+  /**
+   * Select the view (named manifest preset or explicit geometry); queues a
+   * `view_change` event. `durationMs` defaults to the stage's view transition
+   * duration; `source` defaults to `"host"`.
+   */
+  setView(view: ViewTarget, options?: StageViewOptions): void;
+  /** Resolved view presets of the loaded manifest (defaults before any load). */
+  getViews(): Readonly<ViewPresets>;
   /** Stop, release the adapter. Idempotent. */
   destroy(): void;
 }
@@ -256,6 +299,22 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
       reducedMotion: options.reducedMotion,
     });
 
+  const autoZoomEnabled = options.autoZoom !== false;
+  const autoZoomOptions: AutoZoomOptions =
+    typeof options.autoZoom === "object" && options.autoZoom !== null
+      ? options.autoZoom
+      : {};
+  const viewTransitionMs =
+    options.reducedMotion === true
+      ? 0
+      : typeof options.viewTransitionMs === "number" && Number.isFinite(options.viewTransitionMs)
+        ? Math.max(0, options.viewTransitionMs)
+        : VIEW_TRANSITION_MS;
+  const autoTransitionMs =
+    typeof autoZoomOptions.transitionMs === "number" && Number.isFinite(autoZoomOptions.transitionMs)
+      ? Math.max(0, autoZoomOptions.transitionMs)
+      : viewTransitionMs;
+
   let state = options.initialState ?? createInitialState();
   let rendered = state;
   let queue: StageEvent[] = [];
@@ -265,6 +324,14 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
   let running = false;
   let cancelFrame: (() => void) | null = null;
   let lastTickAt: number | null = null;
+
+  // --- view driver (0.2.0) -------------------------------------------------
+  let viewPresets: ViewPresets = resolveViewPresets();
+  let viewTransition: ViewTransition | null = null;
+  let adapterViewTarget: ViewPreset = cloneViewPreset(state.view.target);
+  let viewActivityAt: number | null = null;
+  let trackedSpeaking = state.speaking.active;
+  let trackedExpressionKey = state.expression.key;
 
   const adapter = factory({
     target: options.canvas,
@@ -298,6 +365,36 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
     const validated = confirmManifest(next);
     await adapter.loadAppearance(validated);
     manifest = validated;
+    viewPresets = resolveViewPresets(validated.views, validated.anchors);
+    // Re-resolve the current target against the new manifest's presets: a
+    // named target follows the new preset table; explicit geometry is kept.
+    const resolvedName = state.view.name;
+    const nextName = resolvedName
+      ? viewPresets[resolvedName]
+        ? resolvedName
+        : "body"
+      : null;
+    const nextTarget = resolvedName
+      ? cloneViewPreset(
+          (nextName ? viewPresets[nextName] : undefined) ?? viewPresets.body!,
+        )
+      : state.view.target;
+    if (nextName !== state.view.name || !viewsEqual(nextTarget, state.view.target)) {
+      state = reduce(state, {
+        type: STAGE_LOCAL_EVENT_TYPE.VIEW_CHANGE,
+        payload: {
+          view: nextTarget,
+          name: nextName,
+          source: state.view.source,
+          override: state.view.override,
+          durationMs: 0,
+        },
+        t: clock(),
+      });
+      viewTransition = null;
+      adapterViewTarget = cloneViewPreset(state.view.target);
+      adapter.setView(cloneViewPreset(state.view.target), { durationMs: 0 });
+    }
   };
 
   // Initial manifest (inline wins over URL).
@@ -315,6 +412,27 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
       throw new StageError("mount_failed", "adapter failed to mount", { cause });
     }
   }
+
+  /**
+   * Resolve a queued `view_change` named view against the loaded manifest's
+   * presets before reducing (the reducer itself only knows the built-ins).
+   */
+  const resolveQueuedViewEvent = (event: StageEvent): StageEvent => {
+    if (event.type !== STAGE_LOCAL_EVENT_TYPE.VIEW_CHANGE) return event;
+    const payload = event.payload;
+    if (!payload || typeof payload.view !== "string") return event;
+    const name = payload.view.trim();
+    const preset = viewPresets[name];
+    if (!preset) return event; // reducer warns unknown_view and holds
+    return {
+      ...event,
+      payload: {
+        ...payload,
+        view: cloneViewPreset(preset),
+        name: payload.name === undefined ? name : payload.name,
+      },
+    };
+  };
 
   const tick = (nowMs?: number): void => {
     if (destroyed) throw new StageError("destroyed", "stage was destroyed");
@@ -336,13 +454,93 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
       });
     }
 
+    let lastViewDuration: number | undefined;
     if (queue.length > 0) {
       const events = queue;
       queue = [];
       let next = state;
-      for (const event of events) next = reduce(next, event);
+      for (const event of events) {
+        if (event.type === STAGE_LOCAL_EVENT_TYPE.VIEW_CHANGE) {
+          const hint = event.payload?.durationMs;
+          lastViewDuration =
+            typeof hint === "number" && Number.isFinite(hint) ? Math.max(0, hint) : undefined;
+          next = reduce(next, resolveQueuedViewEvent(event));
+        } else {
+          next = reduce(next, event);
+        }
+      }
       state = next;
       surfaceWarnings();
+    }
+
+    // --- view target selection ---------------------------------------------
+    let viewDuration = lastViewDuration ?? viewTransitionMs;
+    if (autoZoomEnabled) {
+      const speakingOpen = state.speaking.active && !trackedSpeaking;
+      const speakingClosed = !state.speaking.active && trackedSpeaking;
+      const keyChanged = state.expression.key !== trackedExpressionKey;
+      const neutralKey = autoZoomOptions.neutralKey ?? NEUTRAL_EXPRESSION_KEY;
+      const keyNow = state.expression.key.trim();
+      const strongReaction = keyChanged && keyNow !== "" && keyNow !== neutralKey;
+      if (speakingOpen || speakingClosed || strongReaction) {
+        viewActivityAt = now;
+      }
+      const decision = selectAutoView(
+        {
+          speaking: state.speaking.active,
+          expressionKey: state.expression.key,
+          expressionChanged: keyChanged,
+          lastActivityAt: viewActivityAt,
+          now,
+          override: state.view.override,
+        },
+        autoZoomOptions,
+      );
+      if (decision.view) {
+        const preset = viewPresets[decision.view];
+        if (
+          preset &&
+          (state.view.name !== decision.view || !viewsEqual(state.view.target, preset))
+        ) {
+          state = reduce(state, {
+            type: STAGE_LOCAL_EVENT_TYPE.VIEW_CHANGE,
+            payload: {
+              view: cloneViewPreset(preset),
+              name: decision.view,
+              source: "auto",
+              durationMs: autoTransitionMs,
+            },
+            t: now,
+          });
+          viewDuration = autoTransitionMs;
+        }
+      }
+    }
+    trackedSpeaking = state.speaking.active;
+    trackedExpressionKey = state.expression.key;
+
+    // --- view transform: tell the adapter and mirror the easing ------------
+    if (!viewsEqual(state.view.target, adapterViewTarget)) {
+      const durationMs = Math.max(0, viewDuration);
+      try {
+        adapter.setView(cloneViewPreset(state.view.target), { durationMs });
+      } catch {
+        // an adapter error surfaces through update() below
+      }
+      adapterViewTarget = cloneViewPreset(state.view.target);
+      if (durationMs <= 0 || viewsEqual(state.view.current, state.view.target)) {
+        viewTransition = null;
+        state = setViewCurrent(state, state.view.target);
+      } else {
+        viewTransition = startViewTransition(state.view.current, state.view.target, durationMs);
+        const stepped = stepViewTransition(viewTransition, dt);
+        viewTransition = stepped.transition;
+        if (stepped.view) state = setViewCurrent(state, stepped.view);
+      }
+    } else if (viewTransition) {
+      const stepped = stepViewTransition(viewTransition, dt);
+      viewTransition = stepped.transition;
+      if (stepped.view) state = setViewCurrent(state, stepped.view);
     }
 
     const previous = rendered;
@@ -448,12 +646,38 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
       return fetched;
     },
     getManifest: () => manifest,
+    setView: (view, viewOptions = {}) => {
+      const payload: {
+        view: ViewTarget;
+        source: ViewSource;
+        durationMs?: number;
+        override?: boolean;
+      } = {
+        view,
+        source: viewOptions.source ?? "host",
+      };
+      if (viewOptions.durationMs !== undefined) payload.durationMs = viewOptions.durationMs;
+      if (viewOptions.override !== undefined) payload.override = viewOptions.override;
+      emit({
+        type: STAGE_LOCAL_EVENT_TYPE.VIEW_CHANGE,
+        payload,
+        t: clock(),
+      });
+    },
+    getViews: () => {
+      const copy: ViewPresets = {};
+      for (const [name, preset] of Object.entries(viewPresets)) {
+        copy[name] = cloneViewPreset(preset);
+      }
+      return copy;
+    },
     destroy: () => {
       if (destroyed) return;
       destroyed = true;
       stop();
       adapter.destroy();
       queue = [];
+      viewTransition = null;
     },
   };
 
