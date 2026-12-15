@@ -298,6 +298,31 @@ describe("frame loop", () => {
     expect(stage.snapshot().speaking.viseme).toBeNull();
   });
 
+  it("closes a stale speaking window with the default host clock (Date.now)", async () => {
+    // No injected `now`: the documented default is Date.now, the same domain
+    // host event timestamps (`t`) use. Before the fix the default was
+    // performance.now(), so `until` (Date.now + duration) was never reached.
+    installFake();
+    const stage = await createStage({
+      variant: "fake",
+      manifest: manifest(),
+      transitionMs: 200,
+    });
+    const past = Date.now() - 10_000;
+    stage.dispatch({
+      type: "ENTITY_UTTERANCE",
+      payload: { ...entityUtterance, audio_duration: 1 },
+      t: past,
+    });
+    stage.tick();
+    expect(stage.snapshot().speaking.active).toBe(true);
+
+    // Next tick: `now` (Date.now) is past `until` (past + 1000) -> auto-close.
+    stage.tick();
+    expect(stage.snapshot().speaking.active).toBe(false);
+    expect(stage.snapshot().speaking.viseme).toBeNull();
+  });
+
   it("replays a snapshot through applySnapshot", async () => {
     const { stage } = await created();
     stage.applySnapshot(avatarStateSnapshot);

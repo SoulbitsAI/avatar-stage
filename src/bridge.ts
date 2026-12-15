@@ -11,9 +11,12 @@
  *     rejected by the decoder, never crashed on).
  *   - Events keep the engine's snake_case payload tags verbatim; envelope-level
  *     fields are camelCase (`requestId`, `replyTo`) and `t` is host-clock ms.
- *   - Batching flushes at most 60 Hz, keeps one envelope per channel
- *     (latest-wins) and coalesces the viseme channel into a single envelope
- *     whose amplitude is the window peak.
+ *   - Batching flushes at most 60 Hz. Pose channels keep one envelope per
+ *     channel (latest-wins); the viseme channel coalesces into a single
+ *     envelope whose amplitude is the window peak; the state channel preserves
+ *     every lifecycle envelope in FIFO order because its events are not
+ *     interchangeable (e.g. `host/playback {active:false}` immediately followed
+ *     by `STT_SPEECH_STARTED` must both reach the reducer).
  */
 
 import {
@@ -199,8 +202,9 @@ export function toWireState(state: AvatarStageState): WireStageState {
 // ---------------------------------------------------------------------------
 
 /**
- * Batching channels. Latest-wins per channel; the viseme channel coalesces
- * (one envelope per flush window, carrying the window's peak amplitude).
+ * Batching channels. Pose channels are latest-wins; the viseme channel
+ * coalesces (one envelope per flush window, carrying the window's peak
+ * amplitude); the state channel is ordered FIFO (no envelope is dropped).
  */
 export const BRIDGE_CHANNEL = {
   EXPRESSION: "expression",
@@ -232,7 +236,7 @@ export function channelOf(envelope: BridgeEnvelope): BridgeChannel {
 }
 
 /** Drop policy applied when a channel already holds an envelope. */
-export type DropPolicy = "latest-wins" | "coalesce-viseme";
+export type DropPolicy = "latest-wins" | "coalesce-viseme" | "fifo-ordered";
 
 /** Options for `createBridgeBatcher`. */
 export interface BridgeBatcherOptions {
@@ -240,7 +244,7 @@ export interface BridgeBatcherOptions {
   minIntervalMs?: number;
   /** Clock. Defaults to `Date.now`. */
   now?: () => number;
-  /** Max envelopes emitted per flush. Default 16 (five channels ⇒ never hit). */
+  /** Max envelopes emitted per flush. Default 16 (state FIFO can hold several). */
   maxEnvelopesPerFlush?: number;
   /** Called for every envelope discarded by the flush budget. */
   onDrop?: (envelope: BridgeEnvelope) => void;
@@ -250,7 +254,7 @@ export interface BridgeBatcherOptions {
 export interface BridgeBatcherStats {
   enqueued: number;
   flushed: number;
-  /** Envelopes replaced by the latest-wins/coalesce policy. */
+  /** Envelopes replaced by the latest-wins/coalesce policy (state FIFO never coalesces). */
   coalesced: number;
   /** Envelopes discarded by `maxEnvelopesPerFlush`. */
   dropped: number;
@@ -285,20 +289,34 @@ const CHANNEL_ORDER: readonly BridgeChannel[] = [
 /**
  * Create a batching queue.
  *
- * Backpressure model: a channel holds at most one envelope. A newer envelope
- * replaces the pending one (`coalesced++`), which is the designed drop policy —
- * a stage that cannot keep up renders the newest pose, never a backlog. The
- * viseme channel additionally merges amplitude as the window peak, so a fast
- * lip-sync source never loses a syllable's loudest frame.
+ * Backpressure model: a pose channel holds at most one envelope. A newer
+ * envelope replaces the pending one (`coalesced++`), which is the designed drop
+ * policy — a stage that cannot keep up renders the newest pose, never a
+ * backlog. The viseme channel additionally merges amplitude as the window
+ * peak, so a fast lip-sync source never loses a syllable's loudest frame.
+ *
+ * Exception: the state channel carries ordered lifecycle/activity events
+ * (`host/playback`, `STT_*`, `TYPING_INDICATOR`, `ENTITY_UTTERANCE`, …) whose
+ * effects are not interchangeable, so it keeps a FIFO queue instead of
+ * coalescing; a later event can never erase an earlier stop.
  */
 export function createBridgeBatcher(options: BridgeBatcherOptions = {}): BridgeBatcher {
   const minIntervalMs = options.minIntervalMs ?? DEFAULT_BRIDGE_INTERVAL_MS;
   const clock = options.now ?? (() => Date.now());
   const maxPerFlush = options.maxEnvelopesPerFlush ?? 16;
 
-  const pending = new Map<BridgeChannel, BridgeEnvelope>();
+  const pending = new Map<BridgeChannel, BridgeEnvelope[]>();
   const counters: BridgeBatcherStats = { enqueued: 0, flushed: 0, coalesced: 0, dropped: 0 };
   let lastFlushAt: number | null = null;
+
+  const orderedPending = (): BridgeEnvelope[] => {
+    const ordered: BridgeEnvelope[] = [];
+    for (const channel of CHANNEL_ORDER) {
+      const queued = pending.get(channel);
+      if (queued) ordered.push(...queued);
+    }
+    return ordered;
+  };
 
   return {
     enqueue(envelope) {
@@ -306,11 +324,16 @@ export function createBridgeBatcher(options: BridgeBatcherOptions = {}): BridgeB
       const existing = pending.get(channel);
       counters.enqueued += 1;
       if (!existing) {
-        pending.set(channel, envelope);
+        pending.set(channel, [envelope]);
+        return;
+      }
+      if (channel === BRIDGE_CHANNEL.STATE) {
+        // Lifecycle/activity events are ordered, not interchangeable.
+        existing.push(envelope);
         return;
       }
       counters.coalesced += 1;
-      pending.set(channel, mergeEnvelopes(existing, envelope));
+      pending.set(channel, [mergeEnvelopes(existing[0]!, envelope)]);
     },
 
     flush(flushOptions = {}) {
@@ -323,11 +346,7 @@ export function createBridgeBatcher(options: BridgeBatcherOptions = {}): BridgeB
         return [];
       }
 
-      const ordered: BridgeEnvelope[] = [];
-      for (const channel of CHANNEL_ORDER) {
-        const envelope = pending.get(channel);
-        if (envelope) ordered.push(envelope);
-      }
+      const ordered = orderedPending();
       pending.clear();
       lastFlushAt = now;
 
@@ -346,16 +365,13 @@ export function createBridgeBatcher(options: BridgeBatcherOptions = {}): BridgeB
     },
 
     pending() {
-      const ordered: BridgeEnvelope[] = [];
-      for (const channel of CHANNEL_ORDER) {
-        const envelope = pending.get(channel);
-        if (envelope) ordered.push(envelope);
-      }
-      return ordered;
+      return orderedPending();
     },
 
     pendingCount() {
-      return pending.size;
+      let count = 0;
+      for (const queued of pending.values()) count += queued.length;
+      return count;
     },
 
     stats() {

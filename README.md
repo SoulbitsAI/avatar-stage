@@ -214,10 +214,12 @@ const onMessage = (raw: string) => {
 - **Clock:** `offset = hostNow − stageNow` at handshake; half of a reported
   round trip is added for one-way compensation. Stage timestamps become host
   timestamps via `toHostClock()`.
-- **Batching:** at most one flush per `1000/60` ms (≤60 Hz). One envelope per
-  channel, **latest-wins**; the viseme channel **coalesces** into a single
-  envelope carrying the window's peak amplitude, so a fast lip-sync source never
-  loses a loud frame.
+- **Batching:** at most one flush per `1000/60` ms (≤60 Hz). Pose channels keep
+  one envelope per channel, **latest-wins**; the viseme channel **coalesces**
+  into a single envelope carrying the window's peak amplitude, so a fast
+  lip-sync source never loses a loud frame. The state/lifecycle channel is
+  **ordered FIFO** and never coalesces (a playback stop followed immediately by
+  an STT start must deliver both events in order).
 - **Backpressure:** a slow consumer drops the oldest pose, never queues a
   backlog. `stats()` exposes `enqueued / flushed / coalesced / dropped`.
 

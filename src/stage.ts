@@ -246,13 +246,10 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
     throw new StageError("adapter_not_registered", `no adapter registered for variant "${variant}"`);
   }
 
-  const clock =
-    options.now ??
-    (() => {
-      const perf = (globalThis as { performance?: { now?: () => number } }).performance;
-      if (perf && typeof perf.now === "function") return perf.now();
-      return Date.now();
-    });
+  // Host clock in ms (documented default: Date.now). Event `t` stamps are in
+  // host-clock ms, so the stage must tick in the same domain or speaking-window
+  // expiry (`state.speaking.until`) can never be reached.
+  const clock = options.now ?? (() => Date.now());
 
   const transitionMs =
     options.transitionMs ?? resolveTransitionMs(options.transitionBudget ?? "desktop", {

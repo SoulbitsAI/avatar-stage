@@ -17,7 +17,12 @@ import {
 } from "../src/bridge.js";
 import { BRIDGE_ENVELOPE_VERSION } from "../src/events.js";
 import { createInitialState, reduce } from "../src/reducer.js";
-import { aiExpressionUpdateFull, avatarStateSnapshot, typingIndicator } from "./fixtures/engine-payloads.js";
+import {
+  aiExpressionUpdateFull,
+  avatarStateSnapshot,
+  entityUtterance as entityUtteranceForCase,
+  typingIndicator,
+} from "./fixtures/engine-payloads.js";
 
 function viseme(amplitude: number, t: number, name = "aa"): StageEventEnvelope {
   return {
@@ -221,6 +226,90 @@ describe("batcher", () => {
     batcher.enqueue(hostClockHandshake(10));
     const flushed = batcher.flush({ now: 0, force: true });
     expect(flushed.map((envelope) => envelope.type)).toEqual(["host/clock", "stage/event"]);
+  });
+
+  it("preserves every state-channel lifecycle event in order (stop then listen)", () => {
+    const batcher = createBridgeBatcher();
+    batcher.enqueue({
+      v: 1,
+      type: "stage/event",
+      event: { type: "host/playback", payload: { active: false }, t: 4000 },
+    });
+    batcher.enqueue({
+      v: 1,
+      type: "stage/event",
+      event: { type: "STT_SPEECH_STARTED", payload: {}, t: 4000 },
+    });
+
+    const flushed = batcher.flush({ now: 4000, force: true });
+    expect(flushed.map((envelope) => (envelope as StageEventEnvelope).event.type)).toEqual([
+      "host/playback",
+      "STT_SPEECH_STARTED",
+    ]);
+    expect(batcher.stats()).toMatchObject({ enqueued: 2, flushed: 2, coalesced: 0, dropped: 0 });
+
+    // The regression captured on device: speak -> stop (in the same flush
+    // window as listen) must close the mouth while listening turns on.
+    let state = createInitialState();
+    state = reduce(state, {
+      type: "ENTITY_UTTERANCE",
+      payload: { ...entityUtteranceForCase, audio_duration: 8 },
+      t: 1000,
+    });
+    state = reduce(state, {
+      type: "host/viseme",
+      payload: { viseme: "aa", amplitude: 1 },
+      t: 1000,
+    });
+    for (const envelope of flushed) {
+      state = reduce(state, (envelope as StageEventEnvelope).event);
+    }
+    expect(state.speaking).toMatchObject({ active: false, viseme: null, until: null });
+    expect(state.listening).toBe(true);
+  });
+
+  it("preserves reverse order too (listen then stop)", () => {
+    const batcher = createBridgeBatcher();
+    batcher.enqueue({
+      v: 1,
+      type: "stage/event",
+      event: { type: "STT_SPEECH_STARTED", payload: {}, t: 4000 },
+    });
+    batcher.enqueue({
+      v: 1,
+      type: "stage/event",
+      event: { type: "host/playback", payload: { active: false }, t: 4000 },
+    });
+    const flushed = batcher.flush({ now: 4000, force: true });
+    expect(flushed.map((envelope) => (envelope as StageEventEnvelope).event.type)).toEqual([
+      "STT_SPEECH_STARTED",
+      "host/playback",
+    ]);
+    let state = createInitialState();
+    for (const envelope of flushed) {
+      state = reduce(state, (envelope as StageEventEnvelope).event);
+    }
+    expect(state.speaking.active).toBe(false);
+    expect(state.listening).toBe(true);
+  });
+
+  it("preserves stop followed by think in the same window", () => {
+    const batcher = createBridgeBatcher();
+    batcher.enqueue({
+      v: 1,
+      type: "stage/event",
+      event: { type: "host/playback", payload: { active: false }, t: 4000 },
+    });
+    batcher.enqueue({
+      v: 1,
+      type: "stage/event",
+      event: { type: "TYPING_INDICATOR", payload: typingIndicator, t: 4000 },
+    });
+    const flushed = batcher.flush({ now: 4000, force: true });
+    expect(flushed.map((envelope) => (envelope as StageEventEnvelope).event.type)).toEqual([
+      "host/playback",
+      "TYPING_INDICATOR",
+    ]);
   });
 });
 
