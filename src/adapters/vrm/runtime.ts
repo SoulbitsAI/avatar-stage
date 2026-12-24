@@ -73,6 +73,15 @@ export interface LoadedVrmModel {
 /** Loads one model URL. Injected in tests; defaults to three + three-vrm. */
 export type VrmModelLoader = (url: string, format: VrmModelFormat) => Promise<LoadedVrmModel>;
 
+/**
+ * An authenticated bytes fetch for model URLs (the shape the Rive adapter's
+ * `fetchBytes` takes): returns the `fetch` `Response` for the URL. A host whose
+ * asset route needs a token (e.g. the app's loopback token) passes this so the
+ * default loader reads the bytes here and parses them with `parseAsync`
+ * instead of letting `GLTFLoader` request the URL itself.
+ */
+export type VrmBytesFetch = (url: string) => Promise<Response>;
+
 /** The minimal renderer shell: draws the current root. */
 export interface VrmViewport {
   /** Draw one frame of `root` (a no-op when there is nothing to draw). */
@@ -100,10 +109,16 @@ export class VrmRuntimeLoadError extends Error {
  * A `.vrm` registers three-vrm's `VRMLoaderPlugin` on the loader and yields
  * the `VRM` instance (`gltf.userData.vrm`); its `scene` is the root. A garment
  * `.glb` is plain glTF (no VRM plugin) and its `gltf.scene` is the root.
+ *
+ * When `options.fetchBytes` is given, the model bytes are fetched through it
+ * and parsed with `loader.parseAsync(buffer, "")` (asset routes that need an
+ * authenticated fetch); a non-ok response throws `VrmRuntimeLoadError` naming
+ * the URL and the status. Without it, `loader.loadAsync(url)` is used.
  */
 export async function loadVrmModel(
   url: string,
   format: VrmModelFormat,
+  options: { fetchBytes?: VrmBytesFetch } = {},
 ): Promise<LoadedVrmModel> {
   let THREE: typeof import("three");
   let GLTFLoader: typeof import("three/examples/jsm/loaders/GLTFLoader.js").GLTFLoader;
@@ -132,10 +147,36 @@ export async function loadVrmModel(
   }
 
   let gltf: Awaited<ReturnType<typeof loader.loadAsync>>;
-  try {
-    gltf = await loader.loadAsync(url);
-  } catch (cause) {
-    throw new VrmRuntimeLoadError(`failed to load the model: ${url}`, { cause });
+  const fetchBytes = options.fetchBytes;
+  if (typeof fetchBytes === "function") {
+    let response: Response;
+    try {
+      response = await fetchBytes(url);
+    } catch (cause) {
+      throw new VrmRuntimeLoadError(`failed to load the model: ${url}`, { cause });
+    }
+    if (!response || response.ok !== true) {
+      throw new VrmRuntimeLoadError(
+        `failed to load the model: ${url} (status ${response?.status ?? "unknown"})`,
+      );
+    }
+    let buffer: ArrayBuffer;
+    try {
+      buffer = await response.arrayBuffer();
+    } catch (cause) {
+      throw new VrmRuntimeLoadError(`failed to load the model: ${url}`, { cause });
+    }
+    try {
+      gltf = await loader.parseAsync(buffer, "");
+    } catch (cause) {
+      throw new VrmRuntimeLoadError(`failed to load the model: ${url}`, { cause });
+    }
+  } else {
+    try {
+      gltf = await loader.loadAsync(url);
+    } catch (cause) {
+      throw new VrmRuntimeLoadError(`failed to load the model: ${url}`, { cause });
+    }
   }
 
   const vrm = ((gltf.userData as { vrm?: VrmLike } | undefined)?.vrm ?? null) as VrmLike | null;

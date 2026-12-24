@@ -62,6 +62,7 @@ export {
   loadVrmModel,
   type LoadedVrmModel,
   type VrmBoneLike,
+  type VrmBytesFetch,
   type VrmLike,
   type VrmLog,
   type VrmModelFormat,

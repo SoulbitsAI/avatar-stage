@@ -83,7 +83,9 @@ import {
 import {
   defaultVrmModelLoader,
   defaultVrmViewportFactory,
+  loadVrmModel,
   type LoadedVrmModel,
+  type VrmBytesFetch,
   type VrmLog,
   type VrmModelLoader,
   type VrmNodeLike,
@@ -115,6 +117,14 @@ export class VrmAdapterError extends Error {
 export interface VrmAdapterOptions {
   /** Override the lazy three/three-vrm model loader (tests, or a host that preloads). */
   loadModel?: VrmModelLoader;
+  /**
+   * Authenticated bytes fetch for model URLs (the same shape as the Rive
+   * adapter's `fetchBytes`). When given and `loadModel` is not, the default
+   * loader fetches each model's bytes through it and parses them with
+   * `parseAsync` instead of letting `GLTFLoader` request the URL (for asset
+   * routes that need a token).
+   */
+  fetchBytes?: VrmBytesFetch;
   /** Override the renderer shell (tests, or a host that renders the scene itself). */
   createViewport?: VrmViewportFactory;
   /** Debug/warning sink. Defaults to `console.warn` when available, else silence. */
@@ -193,6 +203,8 @@ function readVrmOptions(raw: Record<string, unknown> | undefined): VrmAdapterOpt
   const options: VrmAdapterOptions = {};
   const loadModel = raw.loadModel;
   if (typeof loadModel === "function") options.loadModel = loadModel as VrmModelLoader;
+  const fetchBytes = raw.fetchBytes;
+  if (typeof fetchBytes === "function") options.fetchBytes = fetchBytes as VrmBytesFetch;
   const createViewport = raw.createViewport;
   if (typeof createViewport === "function") {
     options.createViewport = createViewport as VrmViewportFactory;
@@ -248,7 +260,12 @@ export class VrmAdapter implements StageAdapter {
 
   constructor(createOptions: AdapterCreateOptions, options: VrmAdapterOptions = {}) {
     this.log = options.log ?? defaultLog();
-    this.loadModel = options.loadModel ?? defaultVrmModelLoader;
+    const fetchBytes = options.fetchBytes;
+    this.loadModel =
+      options.loadModel ??
+      (typeof fetchBytes === "function"
+        ? (url, format) => loadVrmModel(url, format, { fetchBytes })
+        : defaultVrmModelLoader);
     this.viewportFactory = options.createViewport ?? defaultVrmViewportFactory;
     void createOptions;
   }

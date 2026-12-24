@@ -5,6 +5,7 @@ const mocks = vi.hoisted(() => {
     registered: [] as Array<(parser: unknown) => unknown>,
     pluginParsers: [] as unknown[],
     loadAsync: vi.fn(),
+    parseAsync: vi.fn(),
   };
   class GLTFLoader {
     register(callback: (parser: unknown) => unknown): this {
@@ -13,6 +14,9 @@ const mocks = vi.hoisted(() => {
     }
     loadAsync(url: string): Promise<unknown> {
       return state.loadAsync(url) as Promise<unknown>;
+    }
+    parseAsync(data: ArrayBuffer | string, path: string): Promise<unknown> {
+      return state.parseAsync(data, path) as Promise<unknown>;
     }
   }
   class VRMLoaderPlugin {
@@ -29,8 +33,10 @@ vi.mock("@pixiv/three-vrm", () => ({ VRMLoaderPlugin: mocks.VRMLoaderPlugin }));
 
 import {
   VrmRuntimeLoadError,
+  defaultVrmModelLoader,
   defaultVrmViewportFactory,
   loadVrmModel,
+  type VrmBytesFetch,
 } from "../../../src/adapters/vrm/runtime.js";
 
 function fakeScene(name: string) {
@@ -51,7 +57,19 @@ beforeEach(() => {
   mocks.state.registered.length = 0;
   mocks.state.pluginParsers.length = 0;
   mocks.state.loadAsync.mockReset();
+  mocks.state.parseAsync.mockReset();
 });
+
+function bytesResponse(
+  buffer: ArrayBuffer,
+  status = 200,
+): { ok: boolean; status: number; arrayBuffer: () => Promise<ArrayBuffer> } {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    arrayBuffer: async () => buffer,
+  };
+}
 
 describe("loadVrmModel (three + three-vrm, mocked)", () => {
   it("loads a .vrm with the VRM loader plugin and returns the VRM scene", async () => {
@@ -64,6 +82,7 @@ describe("loadVrmModel (three + three-vrm, mocked)", () => {
     const model = await loadVrmModel("/api/avatar/assets/m.vrm", "vrm");
 
     expect(mocks.state.loadAsync).toHaveBeenCalledWith("/api/avatar/assets/m.vrm");
+    expect(mocks.state.parseAsync).not.toHaveBeenCalled();
     expect(mocks.state.registered).toHaveLength(1);
     const parser = { parser: true };
     const plugin = mocks.state.registered[0]!(parser);
@@ -93,6 +112,78 @@ describe("loadVrmModel (three + three-vrm, mocked)", () => {
   it("wraps a loader failure as VrmRuntimeLoadError", async () => {
     mocks.state.loadAsync.mockRejectedValue(new Error("404"));
     await expect(loadVrmModel("/missing.vrm", "vrm")).rejects.toBeInstanceOf(VrmRuntimeLoadError);
+  });
+
+  it("uses fetchBytes + parseAsync with the fetched buffer when fetchBytes is given", async () => {
+    const gltfScene = fakeScene("gltf");
+    const vrmScene = fakeScene("vrm");
+    const vrm = { scene: vrmScene.scene };
+    mocks.state.parseAsync.mockResolvedValue({ scene: gltfScene.scene, userData: { vrm } });
+    const buffer = new ArrayBuffer(8);
+    const fetchBytes = vi.fn(async () => bytesResponse(buffer)) as unknown as VrmBytesFetch;
+
+    const model = await loadVrmModel("/api/avatar/assets/m.vrm", "vrm", { fetchBytes });
+
+    expect(fetchBytes).toHaveBeenCalledWith("/api/avatar/assets/m.vrm");
+    expect(mocks.state.parseAsync).toHaveBeenCalledWith(buffer, "");
+    expect(mocks.state.loadAsync).not.toHaveBeenCalled();
+    expect(mocks.state.registered).toHaveLength(1);
+    expect(model.root).toBe(vrmScene.scene);
+    expect(model.vrm).toBe(vrm);
+  });
+
+  it("throws VrmRuntimeLoadError naming the URL and status on a non-ok fetchBytes response", async () => {
+    const fetchBytes = vi.fn(async () => bytesResponse(new ArrayBuffer(0), 401)) as unknown as VrmBytesFetch;
+
+    const failure = await loadVrmModel("/api/avatar/assets/m.vrm", "vrm", { fetchBytes }).catch(
+      (error: unknown) => error,
+    );
+
+    expect(failure).toBeInstanceOf(VrmRuntimeLoadError);
+    expect((failure as Error).message).toContain("/api/avatar/assets/m.vrm");
+    expect((failure as Error).message).toContain("401");
+    expect(mocks.state.parseAsync).not.toHaveBeenCalled();
+    expect(mocks.state.loadAsync).not.toHaveBeenCalled();
+  });
+
+  it("wraps a fetchBytes rejection, an unreadable body and a parse failure", async () => {
+    const rejecting = vi.fn(async () => {
+      throw new Error("offline");
+    }) as unknown as VrmBytesFetch;
+    const fetchFailure = await loadVrmModel("/a.vrm", "vrm", { fetchBytes: rejecting }).catch(
+      (error: unknown) => error,
+    );
+    expect(fetchFailure).toBeInstanceOf(VrmRuntimeLoadError);
+    expect((fetchFailure as Error).message).toContain("/a.vrm");
+
+    const unreadable = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      arrayBuffer: async () => {
+        throw new Error("body lost");
+      },
+    })) as unknown as VrmBytesFetch;
+    const bodyFailure = await loadVrmModel("/b.vrm", "vrm", { fetchBytes: unreadable }).catch(
+      (error: unknown) => error,
+    );
+    expect(bodyFailure).toBeInstanceOf(VrmRuntimeLoadError);
+    expect((bodyFailure as Error).message).toContain("/b.vrm");
+
+    mocks.state.parseAsync.mockRejectedValue(new Error("bad gltf"));
+    const good = vi.fn(async () => bytesResponse(new ArrayBuffer(4))) as unknown as VrmBytesFetch;
+    const parseFailure = await loadVrmModel("/c.vrm", "vrm", { fetchBytes: good }).catch(
+      (error: unknown) => error,
+    );
+    expect(parseFailure).toBeInstanceOf(VrmRuntimeLoadError);
+    expect((parseFailure as Error).message).toContain("/c.vrm");
+  });
+
+  it("defaultVrmModelLoader still loads through loadAsync when given nothing", async () => {
+    const gltfScene = fakeScene("gltf");
+    mocks.state.loadAsync.mockResolvedValue({ scene: gltfScene.scene, userData: {} });
+    const model = await defaultVrmModelLoader("/api/avatar/assets/legacy.glb", "glb");
+    expect(mocks.state.loadAsync).toHaveBeenCalledWith("/api/avatar/assets/legacy.glb");
+    expect(model.root).toBe(gltfScene.scene);
   });
 });
 

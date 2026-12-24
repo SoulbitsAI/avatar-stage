@@ -456,6 +456,14 @@ wiring is pending.
 
 ## Version history
 
+- **0.3.1** — VRM adapter authenticated bytes fetch: `VrmBytesFetch`
+  (`(url: string) => Promise<Response>`, the Rive adapter's `fetchBytes` shape)
+  and an optional third parameter on `loadVrmModel(url, format, { fetchBytes })`
+  — with `fetchBytes` the default loader fetches the bytes itself, throws
+  `VrmRuntimeLoadError` naming the URL and status on a non-ok response, and
+  parses the buffer with `loader.parseAsync(buffer, "")` instead of
+  `loader.loadAsync(url)`; `VrmAdapterOptions.fetchBytes` passes it to the
+  default loader when `loadModel` is not given (no other behaviour change).
 - **0.3.0** — appearance-level document and VRM adapter: the appearance document
   type (`AppearanceDocument`, outfit forms R/S/B, `parseAppearanceDocument`,
   `documentForm`/`documentLook`/`documentLookId`, `documentRenderRefusal`); the
