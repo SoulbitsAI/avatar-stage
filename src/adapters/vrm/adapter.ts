@@ -1,0 +1,706 @@
+/**
+ * `@soulbitsai/avatar-stage/adapters/vrm` — the VRM `StageAdapter`, bundle-facing
+ * parts (AvatarBundleSpec.md §10, phase 4-1).
+ *
+ * This phase makes the two VRM forms load and show; expressions, visemes,
+ * stances, idle motion and the device-tier performance presets are the VRM
+ * adapter's rendering work (phases 7-1 and 7-2).
+ *
+ * ## What it accepts
+ *
+ * `loadAppearance` takes the appearance-level document (§10) — a form R/S
+ * document (`look` set, `state` null or a form S state key) or a form B
+ * document (`look` null, `body` set, `garments` in order) — or, for
+ * compatibility, today's resolved look document / `AppearanceManifest` of
+ * variant `vrm`. A document whose mounted look is not `vrm` is refused
+ * (`VrmAdapterError("unsupported_document")`).
+ *
+ * ## Forms
+ *
+ *   - **R / S** — load the `model` asset of `look`. A form S document (or a
+ *     look whose manifest declares `outfit_states`) applies
+ *     `manifest.outfit_states[state]` — the `show` and `hide` node lists — or
+ *     the default state when `state` is null: the `"default"` key when it
+ *     exists, else no state is applied and every node keeps its authored
+ *     visibility. An unknown state logs a warning and falls back to the
+ *     default state. Loading the same look again with
+ *     another state re-applies visibility on the loaded model without
+ *     reloading it.
+ *   - **B** — load the `model` asset of `body`; for each garment document load
+ *     its `.glb`, compare the armature signature (the garment's bones must
+ *     exist on the body; height and scale within tolerance), then attach the
+ *     garment's skinned meshes to the body's skeleton. A mismatch logs a
+ *     warning and the garment still attaches. With no garments it is the
+ *     undressed outfit. Then every node named in a worn garment's
+ *     `manifest.hides` is hidden wherever it sits in the scene (the body or
+ *     another garment); a node no worn garment names is shown; a name that
+ *     matches no node logs a warning (D272). Removing a garment re-evaluates
+ *     the hides, so a node only that garment named is shown again.
+ *   - **A clothed outfit is never shown without its garments**: in form B with
+ *     garments, if a garment fails to load the body is dropped too and the
+ *     load fails — the bare body is never left on screen.
+ *
+ * ## Dependencies
+ *
+ * `three` and `@pixiv/three-vrm` are optional peer dependencies, reached only
+ * through the dynamic imports in `runtime.ts`; the core stays renderer-free.
+ * Tests inject a fake model loader and a fake viewport, so no GL context and
+ * no three.js are needed in CI.
+ */
+
+import {
+  DuplicateAdapterError,
+  registerAdapter,
+  type AdapterCreateOptions,
+  type AppearanceManifest,
+  type RegisterAdapterOptions,
+  type StageAdapter,
+  type StageMountTarget,
+  type TransitionOptions,
+} from "../../adapter.js";
+import type { AppearanceDocument } from "../../document.js";
+import type { AvatarStageState } from "../../reducer.js";
+import type { Viseme } from "../../viseme.js";
+import type { ViewApplyOptions, ViewApplyResult, ViewTarget } from "../../view.js";
+import {
+  applyHides,
+  applyOutfitState,
+  attachGarment,
+  compareArmatures,
+  detachGarment,
+  findSkeleton,
+  walkNodes,
+} from "./garment.js";
+import {
+  VRM_VARIANT,
+  fitsBodyArmature,
+  parseVrmAppearance,
+  vrmAppearanceRefusal,
+  type VrmManifest,
+  type VrmManifestIssue,
+  type VrmModelSource,
+} from "./manifest.js";
+import {
+  defaultVrmModelLoader,
+  defaultVrmViewportFactory,
+  type LoadedVrmModel,
+  type VrmLog,
+  type VrmModelLoader,
+  type VrmNodeLike,
+  type VrmViewport,
+  type VrmViewportFactory,
+} from "./runtime.js";
+
+/** Error codes `VrmAdapter` raises. */
+export type VrmAdapterErrorCode =
+  | "unsupported_document"
+  | "missing_source"
+  | "model_load_failed"
+  | "garment_load_failed"
+  | "mount_failed"
+  | "destroyed";
+
+/** Typed adapter error (the stage surfaces `loadAppearance`/`mount` failures). */
+export class VrmAdapterError extends Error {
+  readonly code: VrmAdapterErrorCode;
+
+  constructor(code: VrmAdapterErrorCode, message: string, options?: { cause?: unknown }) {
+    super(message, options as ErrorOptions | undefined);
+    this.name = "VrmAdapterError";
+    this.code = code;
+  }
+}
+
+/** Variant-owned options hosts pass through `createStage({adapterOptions})`. */
+export interface VrmAdapterOptions {
+  /** Override the lazy three/three-vrm model loader (tests, or a host that preloads). */
+  loadModel?: VrmModelLoader;
+  /** Override the renderer shell (tests, or a host that renders the scene itself). */
+  createViewport?: VrmViewportFactory;
+  /** Debug/warning sink. Defaults to `console.warn` when available, else silence. */
+  log?: VrmLog;
+}
+
+/** Adapter lifecycle status reported by `getDiagnostics()`. */
+export type VrmAdapterStatus = "idle" | "loading" | "ready" | "failed" | "destroyed";
+
+/** Diagnostics for tests and host debug panels. */
+export interface VrmAdapterDiagnostics {
+  status: VrmAdapterStatus;
+  mounted: boolean;
+  destroyed: boolean;
+  /** The loaded form (`r`, `s`, `b`), or null before the first load. */
+  form: "r" | "s" | "b" | null;
+  /** Library item id of the mounted look (the look, or the body in form B). */
+  libraryItemId: string | null;
+  /** Form S state applied (null for form R/B or a null state). */
+  state: string | null;
+  /** Garment library item ids currently attached (form B), in order. */
+  garmentIds: string[];
+  /** Node names hidden by the current form S state or garment `hides`. */
+  hiddenNodes: string[];
+  /** Warnings logged since construction (armature mismatch, unknown state, missing node). */
+  warnings: string[];
+  /** Model loads performed since construction (a reused form S look does not reload). */
+  modelLoads: number;
+  /** Structured manifest issues of the last load. */
+  issues: VrmManifestIssue[];
+}
+
+interface VrmTarget {
+  form: "r" | "s" | "b";
+  stance: string;
+  state: string | null;
+  look: VrmManifest | null;
+  body: VrmManifest | null;
+  garments: VrmManifest[];
+  issues: VrmManifestIssue[];
+}
+
+interface VrmGarmentSession {
+  /** Stable id for `removeGarment`: the library item id, else the source URL. */
+  id: string;
+  libraryItemId: string | null;
+  model: LoadedVrmModel;
+  manifest: VrmManifest;
+}
+
+interface VrmSession {
+  form: "r" | "s" | "b";
+  /** Root of the displayed model (the look/body root; garments are children in form B). */
+  root: VrmNodeLike;
+  primary: LoadedVrmModel;
+  garments: VrmGarmentSession[];
+  manifest: VrmManifest;
+  sourceUrl: string | null;
+  libraryItemId: string | null;
+  state: string | null;
+  hiddenNodes: string[];
+  /** Authored visibility of the primary root's nodes (restored before a new state). */
+  authoredVisibility: Map<VrmNodeLike, boolean>;
+}
+
+function defaultLog(): VrmLog {
+  const consoleLike = (globalThis as { console?: Console }).console;
+  if (consoleLike && typeof consoleLike.warn === "function") {
+    return (message: string, detail?: unknown) => consoleLike.warn(message, detail);
+  }
+  return () => {};
+}
+
+function readVrmOptions(raw: Record<string, unknown> | undefined): VrmAdapterOptions {
+  if (!raw) return {};
+  const options: VrmAdapterOptions = {};
+  const loadModel = raw.loadModel;
+  if (typeof loadModel === "function") options.loadModel = loadModel as VrmModelLoader;
+  const createViewport = raw.createViewport;
+  if (typeof createViewport === "function") {
+    options.createViewport = createViewport as VrmViewportFactory;
+  }
+  const log = raw.log;
+  if (typeof log === "function") options.log = log as VrmLog;
+  return options;
+}
+
+function snapshotVisibility(root: VrmNodeLike): Map<VrmNodeLike, boolean> {
+  const map = new Map<VrmNodeLike, boolean>();
+  walkNodes(root, (node) => {
+    map.set(node, node.visible !== false);
+  });
+  return map;
+}
+
+function restoreVisibility(map: Map<VrmNodeLike, boolean>): void {
+  for (const [node, visible] of map) node.visible = visible;
+}
+
+function safeDispose(model: LoadedVrmModel | null | undefined): void {
+  if (!model) return;
+  try {
+    model.dispose?.();
+  } catch {
+    // Teardown must never throw.
+  }
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** The `vrm` adapter. Exported so tests can construct it without the registry. */
+export class VrmAdapter implements StageAdapter {
+  readonly variant = VRM_VARIANT;
+
+  private readonly log: VrmLog;
+  private readonly loadModel: VrmModelLoader;
+  private readonly viewportFactory: VrmViewportFactory;
+
+  private session: VrmSession | null = null;
+  private viewport: VrmViewport | null = null;
+  private mounted = false;
+  private destroyed = false;
+  private status: VrmAdapterStatus = "idle";
+  private loadToken = 0;
+  private modelLoads = 0;
+  private issues: VrmManifestIssue[] = [];
+  private readonly warnings: string[] = [];
+  private readonly logged = new Set<string>();
+
+  constructor(createOptions: AdapterCreateOptions, options: VrmAdapterOptions = {}) {
+    this.log = options.log ?? defaultLog();
+    this.loadModel = options.loadModel ?? defaultVrmModelLoader;
+    this.viewportFactory = options.createViewport ?? defaultVrmViewportFactory;
+    void createOptions;
+  }
+
+  // -------------------------------------------------------------------------
+  // StageAdapter
+  // -------------------------------------------------------------------------
+
+  async mount(target: StageMountTarget, _state: AvatarStageState): Promise<void> {
+    this.assertAlive();
+    this.mounted = true;
+    try {
+      this.viewport = this.viewportFactory(target);
+    } catch (cause) {
+      this.viewport = null;
+      throw new VrmAdapterError("mount_failed", "the VRM renderer failed to initialize", {
+        cause,
+      });
+    }
+    this.render(0);
+  }
+
+  update(_state: AvatarStageState, dtMs: number): void {
+    if (this.destroyed) return;
+    const dtSeconds = Math.max(0, dtMs) / 1000;
+    const vrm = this.session?.primary.vrm ?? null;
+    if (vrm && typeof vrm.update === "function") {
+      try {
+        vrm.update(dtSeconds);
+      } catch (cause) {
+        this.warn(`vrm: model update failed: ${errorMessage(cause)}`);
+      }
+    }
+    this.render(dtSeconds);
+  }
+
+  /** Expressions and visemes are phase 7-1: the mouth channel is a no-op here. */
+  setSpeaking(_viseme: Viseme | null, _amplitude: number): void {
+    // Intentionally empty (phase 4-1 only loads and shows the two forms).
+  }
+
+  async loadAppearance(manifest: AppearanceManifest | AppearanceDocument): Promise<void> {
+    if (this.destroyed) return;
+    const token = ++this.loadToken;
+    this.status = "loading";
+    try {
+      const target = this.resolveTarget(manifest);
+      if (target.form === "b") {
+        await this.loadFormB(target, token);
+      } else {
+        await this.loadLook(target, token);
+      }
+    } catch (error) {
+      if (token === this.loadToken && !this.destroyed) {
+        // Never leave a bare body or a stale outfit on screen after a failed load.
+        this.clearSession();
+        this.status = "failed";
+      }
+      if (error instanceof VrmAdapterError) throw error;
+      throw new VrmAdapterError("model_load_failed", errorMessage(error), { cause: error });
+    }
+  }
+
+  /** Stances and expression poses are phase 7-1; the state is kept for `update`. */
+  transition(_state: AvatarStageState, _options: TransitionOptions): void {
+    // Stances and expression poses are phase 7-1.
+  }
+
+  /**
+   * The view transform belongs to the VRM renderer work (phase 7-1): the
+   * adapter reports `unsupported` instead of throwing, like the sheet adapter.
+   */
+  setView(_view: ViewTarget, _options: ViewApplyOptions = {}): ViewApplyResult {
+    if (this.destroyed) {
+      return { ok: false, code: "destroyed", reason: "vrm adapter was destroyed" };
+    }
+    return {
+      ok: false,
+      code: "unsupported",
+      reason: "the VRM view transform is part of the VRM renderer work (phase 7-1)",
+    };
+  }
+
+  destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.status = "destroyed";
+    this.clearSession();
+    try {
+      this.viewport?.dispose();
+    } catch {
+      // Teardown must never throw.
+    }
+    this.viewport = null;
+    this.mounted = false;
+  }
+
+  // -------------------------------------------------------------------------
+  // bundle-facing API
+  // -------------------------------------------------------------------------
+
+  /**
+   * Remove one worn garment from the current form B scene: detach its root,
+   * dispose its model and re-evaluate the `hides` across the remaining scene
+   * (a node only the removed garment named is shown again). Returns whether a
+   * garment was removed.
+   */
+  removeGarment(garmentId: string): boolean {
+    const session = this.session;
+    if (!session || session.form !== "b") return false;
+    const index = session.garments.findIndex(
+      (garment) => garment.id === garmentId || garment.libraryItemId === garmentId,
+    );
+    if (index < 0) return false;
+    const [removed] = session.garments.splice(index, 1);
+    if (removed) {
+      detachGarment(session.root, removed.model.root);
+      safeDispose(removed.model);
+    }
+    this.applyGarmentHides(session);
+    this.render(0);
+    return true;
+  }
+
+  /** The root node of the currently loaded model (null before the first load). */
+  getSceneRoot(): VrmNodeLike | null {
+    return this.session?.root ?? null;
+  }
+
+  /** Diagnostics for tests and host debug panels. */
+  getDiagnostics(): VrmAdapterDiagnostics {
+    return {
+      status: this.status,
+      mounted: this.mounted,
+      destroyed: this.destroyed,
+      form: this.session?.form ?? null,
+      libraryItemId: this.session?.libraryItemId ?? null,
+      state: this.session?.state ?? null,
+      garmentIds: this.session ? this.session.garments.map((garment) => garment.id) : [],
+      hiddenNodes: this.session ? [...this.session.hiddenNodes] : [],
+      warnings: [...this.warnings],
+      modelLoads: this.modelLoads,
+      issues: [...this.issues],
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // loading
+  // -------------------------------------------------------------------------
+
+  private resolveTarget(input: unknown): VrmTarget {
+    const refusal = vrmAppearanceRefusal(input);
+    if (refusal !== null) {
+      throw new VrmAdapterError("unsupported_document", refusal);
+    }
+    const parsed = parseVrmAppearance(input);
+    if (!parsed) {
+      throw new VrmAdapterError("unsupported_document", "the document is not a VRM appearance");
+    }
+    return {
+      form: parsed.form,
+      stance: parsed.stance,
+      state: parsed.state,
+      look: parsed.look,
+      body: parsed.body,
+      garments: parsed.garments,
+      issues: parsed.issues,
+    };
+  }
+
+  private async loadLook(target: VrmTarget, token: number): Promise<void> {
+    const look = target.look;
+    if (!look) {
+      throw new VrmAdapterError("unsupported_document", "the document has no look");
+    }
+    this.recordIssues(look.issues);
+    const source = look.source;
+    if (!source) {
+      throw new VrmAdapterError("missing_source", "the look has no model asset");
+    }
+
+    // Form S state switch on the already-loaded look: re-apply visibility
+    // without reloading the model (6-2: switching outfits switches node
+    // visibility without a remount of the model).
+    const existing = this.session;
+    if (
+      existing &&
+      (existing.form === "r" || existing.form === "s") &&
+      existing.sourceUrl === source.url
+    ) {
+      restoreVisibility(existing.authoredVisibility);
+      const hidden = this.applyLookVisibility(existing.root, look, target.state);
+      existing.form = target.form;
+      existing.manifest = look;
+      existing.state = target.state;
+      existing.libraryItemId = look.libraryItemId;
+      existing.hiddenNodes = hidden;
+      this.status = "ready";
+      this.render(0);
+      return;
+    }
+
+    const model = await this.loadModelOrThrow(source, "model_load_failed", "look");
+    if (this.destroyed || token !== this.loadToken) {
+      safeDispose(model);
+      return;
+    }
+    const authoredVisibility = snapshotVisibility(model.root);
+    const hidden = this.applyLookVisibility(model.root, look, target.state);
+    this.replaceSession({
+      form: target.form,
+      root: model.root,
+      primary: model,
+      garments: [],
+      manifest: look,
+      sourceUrl: source.url,
+      libraryItemId: look.libraryItemId,
+      state: target.state,
+      hiddenNodes: hidden,
+      authoredVisibility,
+    });
+    this.status = "ready";
+    this.render(0);
+  }
+
+  private async loadFormB(target: VrmTarget, token: number): Promise<void> {
+    const body = target.body;
+    if (!body) {
+      throw new VrmAdapterError("unsupported_document", "the document has no body");
+    }
+    this.recordIssues(body.issues);
+    const bodySource = body.source;
+    if (!bodySource) {
+      throw new VrmAdapterError("missing_source", "the body has no model asset");
+    }
+
+    const bodyModel = await this.loadModelOrThrow(bodySource, "model_load_failed", "body");
+    if (this.destroyed || token !== this.loadToken) {
+      safeDispose(bodyModel);
+      return;
+    }
+
+    const bodySkeleton = findSkeleton(bodyModel.root);
+    const bodyArmature = body.armature ?? fitsBodyArmature(body.raw);
+    const loadedGarments: VrmGarmentSession[] = [];
+    try {
+      for (const garment of target.garments) {
+        this.recordIssues(garment.issues);
+        const garmentSource = garment.source;
+        const label = garment.libraryItemId ?? garmentSource?.url ?? "garment";
+        if (!garmentSource) {
+          throw new VrmAdapterError("missing_source", `garment ${label} has no model asset`);
+        }
+        const garmentModel = await this.loadModelOrThrow(
+          garmentSource,
+          "garment_load_failed",
+          `garment ${label}`,
+        );
+        if (this.destroyed || token !== this.loadToken) {
+          safeDispose(garmentModel);
+          throw new VrmAdapterError("destroyed", "vrm adapter was destroyed");
+        }
+
+        // Armature comparison: a mismatch is a warning, not a failure (R29).
+        const garmentArmature = garment.armature ?? fitsBodyArmature(garment.raw);
+        if (bodyArmature && garmentArmature) {
+          const comparison = compareArmatures(bodyArmature, garmentArmature);
+          if (!comparison.compatible) {
+            this.warn(
+              `vrm: garment ${label} armature mismatch (${comparison.reasons.join("; ")}); attaching anyway`,
+            );
+          }
+        } else {
+          this.warn(
+            `vrm: garment ${label} armature signature missing; attaching without comparison`,
+          );
+        }
+
+        const attach = attachGarment(bodyModel.root, garmentModel.root, bodySkeleton);
+        if (!bodySkeleton) {
+          this.warn(`vrm: the body has no skeleton; garment ${label} attached without skinning`);
+        } else if (attach.missingBones > 0) {
+          this.warn(
+            `vrm: garment ${label} has ${attach.missingBones} bone(s) not on the body; kept as-is`,
+          );
+        }
+        loadedGarments.push({
+          id: garment.libraryItemId ?? garmentSource.url,
+          libraryItemId: garment.libraryItemId,
+          model: garmentModel,
+          manifest: garment,
+        });
+      }
+    } catch (error) {
+      // A clothed outfit is never shown without its garments: drop the body too.
+      for (const garment of loadedGarments) safeDispose(garment.model);
+      safeDispose(bodyModel);
+      throw error;
+    }
+
+    const session: VrmSession = {
+      form: "b",
+      root: bodyModel.root,
+      primary: bodyModel,
+      garments: loadedGarments,
+      manifest: body,
+      sourceUrl: bodySource.url,
+      libraryItemId: body.libraryItemId,
+      state: null,
+      hiddenNodes: [],
+      authoredVisibility: snapshotVisibility(bodyModel.root),
+    };
+    this.applyGarmentHides(session);
+    this.replaceSession(session);
+    this.status = "ready";
+    this.render(0);
+  }
+
+  private async loadModelOrThrow(
+    source: VrmModelSource,
+    code: "model_load_failed" | "garment_load_failed",
+    what: string,
+  ): Promise<LoadedVrmModel> {
+    this.modelLoads += 1;
+    try {
+      const model = await this.loadModel(source.url, source.format);
+      if (!model || !model.root) {
+        throw new Error("the loader returned no model root");
+      }
+      return model;
+    } catch (cause) {
+      throw new VrmAdapterError(code, `failed to load the ${what} model: ${source.url}`, {
+        cause,
+      });
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // visibility
+  // -------------------------------------------------------------------------
+
+  private applyLookVisibility(
+    root: VrmNodeLike,
+    manifest: VrmManifest,
+    state: string | null,
+  ): string[] {
+    if (manifest.outfitStates.size === 0) {
+      if (state !== null) {
+        this.warn(`vrm: state "${state}" requested but the look declares no outfit_states`);
+      }
+      return [];
+    }
+    let key = state;
+    if (key === null) {
+      // Default state: the `"default"` key when declared; without it, no state
+      // is applied and every node keeps its authored visibility.
+      key = manifest.defaultState;
+    } else if (!manifest.outfitStates.has(key)) {
+      key = manifest.defaultState;
+      this.warn(
+        key !== null
+          ? `vrm: unknown outfit state "${state}"; using the default state "${key}"`
+          : `vrm: unknown outfit state "${state}"; no default state declared, leaving authored visibility`,
+      );
+    }
+    if (key === null) return [];
+    const entry = manifest.outfitStates.get(key);
+    if (!entry) return [];
+    const result = applyOutfitState(root, entry);
+    for (const name of result.missing) {
+      this.warn(`vrm: outfit state "${key}" names node "${name}" which is not in the model`);
+    }
+    return entry.hide.filter((name) => result.matched.includes(name));
+  }
+
+  private applyGarmentHides(session: VrmSession): void {
+    const hides = new Set<string>();
+    for (const garment of session.garments) {
+      for (const name of garment.manifest.hides) hides.add(name);
+    }
+    const roots: VrmNodeLike[] = [session.root];
+    for (const garment of session.garments) roots.push(garment.model.root);
+    const result = applyHides(roots, hides);
+    for (const name of result.missing) {
+      this.warn(`vrm: garment hides names node "${name}" which is not in the scene`);
+    }
+    session.hiddenNodes = result.hidden;
+  }
+
+  // -------------------------------------------------------------------------
+  // session lifecycle
+  // -------------------------------------------------------------------------
+
+  private replaceSession(next: VrmSession): void {
+    this.clearSession();
+    this.session = next;
+  }
+
+  private clearSession(): void {
+    const session = this.session;
+    if (!session) return;
+    this.session = null;
+    for (const garment of session.garments) safeDispose(garment.model);
+    safeDispose(session.primary);
+  }
+
+  private render(dtSeconds: number): void {
+    if (!this.viewport) return;
+    try {
+      this.viewport.render(this.session?.root ?? null, dtSeconds);
+    } catch (cause) {
+      this.warn(`vrm: render failed: ${errorMessage(cause)}`);
+    }
+  }
+
+  private recordIssues(issues: readonly VrmManifestIssue[]): void {
+    this.issues = [...issues];
+    for (const issue of issues) {
+      this.log(`vrm: ${issue.severity} (${issue.code}): ${issue.message}`);
+    }
+  }
+
+  private warn(message: string): void {
+    if (this.logged.has(message)) return;
+    this.logged.add(message);
+    this.warnings.push(message);
+    this.log(message);
+  }
+
+  private assertAlive(): void {
+    if (this.destroyed) throw new VrmAdapterError("destroyed", "vrm adapter was destroyed");
+  }
+}
+
+/** Factory registered with the core (`StageAdapterFactory`). */
+export function createVrmAdapter(createOptions: AdapterCreateOptions): VrmAdapter {
+  return new VrmAdapter(createOptions, readVrmOptions(createOptions.options));
+}
+
+/**
+ * Register (or re-register) the `vrm` variant. The import side effect in
+ * `index.ts` registers once; hosts/tests that reset the registry can call this
+ * explicitly.
+ */
+export function registerVrmAdapter(options: RegisterAdapterOptions = {}): void {
+  try {
+    registerAdapter(VRM_VARIANT, createVrmAdapter, options);
+  } catch (error) {
+    if (error instanceof DuplicateAdapterError && options.override !== true) {
+      // Already registered by the module side effect: that is the intended state.
+      return;
+    }
+    throw error;
+  }
+}

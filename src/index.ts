@@ -146,6 +146,25 @@ export {
 } from "./adapter.js";
 
 /**
+ * The appearance-level document the stage receives (AvatarBundleSpec.md §10):
+ * the three outfit forms (R, S, B), the resolved look shape it wraps and the
+ * guards/helpers hosts and adapters share.
+ */
+export {
+  canRenderDocument,
+  documentForm,
+  documentLook,
+  documentLookId,
+  documentRenderRefusal,
+  isAppearanceDocument,
+  isResolvedLook,
+  parseAppearanceDocument,
+  type AppearanceDocument,
+  type AppearanceDocumentForm,
+  type ResolvedLook,
+} from "./document.js";
+
+/**
  * The shared view contract (0.2.0): manifest `views` presets, adapter
  * `setView` transform math, the pure auto-zoom selector, gesture helpers and
  * the WebView gesture controller.

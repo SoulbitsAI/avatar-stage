@@ -59,6 +59,7 @@
  */
 
 import type { AppearanceManifest } from "../../adapter.js";
+import type { AppearanceDocument } from "../../document.js";
 import { matchAvailableKey, splitCompoundKey } from "../../keys.js";
 import { normalizeViseme, type Viseme } from "../../viseme.js";
 import {
@@ -366,7 +367,17 @@ interface AssetIndex {
 function collectAssets(source: unknown): AssetIndex {
   const byKey = new Map<string, AssetRecord>();
   const all: AssetRecord[] = [];
-  const list = isRecord(source) && Array.isArray(source.assets) ? source.assets : [];
+  // Resolved assets sit on the resolved look (`source.assets`) or, for an
+  // appearance document (§10), on its mounted look (`source.look.assets`).
+  const record = isRecord(source) ? source : null;
+  const look = record ? maybeJson(record.look) : null;
+  const list = record
+    ? Array.isArray(record.assets)
+      ? record.assets
+      : isRecord(look) && Array.isArray(look.assets)
+        ? look.assets
+        : []
+    : [];
   for (const item of list) {
     if (!isRecord(item)) continue;
     const url = asString(item.url);
@@ -465,7 +476,19 @@ function findRiveDocument(source: unknown): RiveDocument {
   const rive = maybeJson(source.rive);
   if (isRecord(rive) && looksAuthored(rive)) return { doc: rive, found: true };
 
-  // 4. A document with none of the known fields is still "found" when it is an
+  // 4. Appearance document (§10): the mounted look is `look`, whose authored
+  // manifest is `look.manifest` (object *or* JSON string).
+  const look = maybeJson(source.look);
+  if (isRecord(look)) {
+    if (looksAuthored(look)) return { doc: look, found: true };
+    const lookManifest = maybeJson(look.manifest);
+    if (isRecord(lookManifest) && looksAuthored(lookManifest)) {
+      return { doc: lookManifest, found: true };
+    }
+    if (isRecord(lookManifest)) return { doc: lookManifest, found: true };
+  }
+
+  // 5. A document with none of the known fields is still "found" when it is an
   // object: the caller reports the missing pieces (instead of silently empty).
   if (isRecord(nested)) return { doc: nested, found: true };
   if (isRecord(rive)) return { doc: rive, found: true };
@@ -563,9 +586,13 @@ export function parseRiveManifest(source: unknown): RiveManifest {
     }
   }
 
+  const look = maybeJson(raw.look);
   return {
-    id: asString(raw.id) ?? null,
-    libraryItemId: asString(raw.library_item_id) ?? null,
+    id: asString(raw.id) ?? asString(raw.appearance_id) ?? null,
+    libraryItemId:
+      asString(raw.library_item_id) ??
+      (isRecord(look) ? asString(look.library_item_id) : null) ??
+      null,
     artboard,
     stateMachine,
     mappings,
@@ -595,8 +622,13 @@ export function validateRiveManifest(source: unknown): RiveManifestValidation {
   };
 }
 
-/** Convenience: parse a host `AppearanceManifest` (variant-owned fields included). */
-export function parseRiveAppearance(manifest: AppearanceManifest): RiveManifest {
+/**
+ * Convenience: parse a host `AppearanceManifest` or the appearance-level
+ * document (variant-owned fields included).
+ */
+export function parseRiveAppearance(
+  manifest: AppearanceManifest | AppearanceDocument,
+): RiveManifest {
   return parseRiveManifest(manifest);
 }
 

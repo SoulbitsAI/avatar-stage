@@ -17,6 +17,7 @@
  *     preserved by the core so adapters can own their own schema version.
  */
 
+import type { AppearanceDocument } from "./document.js";
 import type { AvatarStageState } from "./reducer.js";
 import type { Viseme } from "./viseme.js";
 import type {
@@ -166,8 +167,12 @@ export interface StageAdapter {
    */
   setSpeaking(viseme: Viseme | null, amplitude: number): void;
 
-  /** Swap the rendered appearance. Unknown manifest fields must be ignored. */
-  loadAppearance(manifest: AppearanceManifest): void | Promise<void>;
+  /**
+   * Swap the rendered appearance: the legacy stage manifest, or the engine's
+   * appearance document itself (forms R/S/B, §10). Unknown fields must be
+   * ignored.
+   */
+  loadAppearance(manifest: AppearanceManifest | AppearanceDocument): void | Promise<void>;
 
   /** Blend toward `state` over `options.crossfadeMs` (0 = snap). */
   transition(state: AvatarStageState, options: TransitionOptions): void;

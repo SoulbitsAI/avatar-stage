@@ -22,6 +22,13 @@ import {
   type StageMountTarget,
   type TransitionReason,
 } from "./adapter.js";
+import {
+  documentLook,
+  documentLookId,
+  documentRenderRefusal,
+  parseAppearanceDocument,
+  type AppearanceDocument,
+} from "./document.js";
 import type { StageEvent } from "./events.js";
 import {
   createInitialState,
@@ -55,9 +62,16 @@ export type StageErrorCode =
   | "manifest_fetch_failed"
   | "manifest_invalid"
   | "manifest_variant_mismatch"
+  | "document_unsupported"
   | "mount_failed"
   | "adapter_failed"
   | "destroyed";
+
+/**
+ * What the stage mounts: the legacy stage manifest (`AppearanceManifest`) or
+ * the engine's appearance-level document (`AppearanceDocument`, §10).
+ */
+export type StageAppearanceInput = AppearanceManifest | AppearanceDocument;
 
 /** Typed stage error (no host APIs, works in every runtime). */
 export class StageError extends Error {
@@ -89,11 +103,18 @@ export type FrameScheduler = (callback: () => void) => () => void;
 
 /** Options for `createStage`. */
 export interface CreateStageOptions {
-  /** Registered variant id (`"sheet"`, `"rive"`, `"vrm"`, …). */
-  variant: string;
-  /** Manifest inline (host already fetched it). Wins over `manifestUrl`. */
-  manifest?: AppearanceManifest;
-  /** Manifest URL; fetched through `fetchImpl`. */
+  /**
+   * Registered variant id (`"sheet"`, `"rive"`, `"vrm"`, …). Required for a
+   * legacy manifest; optional for an appearance document, whose variant is the
+   * mounted look's (`look.variant`, or `body.variant` in form B).
+   */
+  variant?: string;
+  /**
+   * Manifest or appearance document inline (host already fetched it). Wins
+   * over `manifestUrl`.
+   */
+  manifest?: StageAppearanceInput;
+  /** Manifest or appearance document URL; fetched through `fetchImpl`. */
   manifestUrl?: string;
   /** Mount target; when omitted the host calls `stage.mount(target)` later. */
   canvas?: StageMountTarget;
@@ -175,12 +196,23 @@ export interface Stage {
    * `viseme` may be any known alias; unknown names collapse to `null`.
    */
   setSpeaking(viseme: string | null, amplitude?: number): void;
-  /** Swap appearance through the adapter (and remember the manifest). */
-  loadAppearance(manifest: AppearanceManifest): Promise<void>;
-  /** Fetch a manifest, then `loadAppearance`. */
-  loadAppearanceUrl(url: string): Promise<AppearanceManifest>;
-  /** The manifest currently loaded (null before the first load). */
-  getManifest(): AppearanceManifest | null;
+  /**
+   * Swap appearance through the adapter (and remember the input). Accepts the
+   * legacy stage manifest or an appearance-level document; a document whose
+   * look id differs from the mounted one re-seeds the look.
+   */
+  loadAppearance(manifest: StageAppearanceInput): Promise<void>;
+  /** Fetch a manifest or appearance document, then `loadAppearance`. */
+  loadAppearanceUrl(url: string): Promise<StageAppearanceInput>;
+  /** The input currently loaded (null before the first load). */
+  getManifest(): StageAppearanceInput | null;
+  /**
+   * The library item id of the mounted look: `documentLookId` for an
+   * appearance document, `library_item_id` for a legacy manifest (null when
+   * neither names one). The host compares it with `documentLookId(document)`
+   * to decide whether a stance change re-seeds the stage.
+   */
+  getMountedLookId(): string | null;
   /**
    * Select the view (named manifest preset or explicit geometry); queues a
    * `view_change` event. `durationMs` defaults to the stage's view transition
@@ -218,6 +250,25 @@ export function defaultFrameScheduler(): FrameScheduler {
   };
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Decode a JSON-object string, or pass an object through (null otherwise). */
+function maybeJsonObject(value: unknown): Record<string, unknown> | null {
+  if (typeof value === "string") {
+    const text = value.trim();
+    if (text === "" || text[0] !== "{") return null;
+    try {
+      const parsed = JSON.parse(text) as unknown;
+      return isRecord(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  return isRecord(value) ? value : null;
+}
+
 function validateManifest(raw: unknown, variant: string): AppearanceManifest {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
     throw new StageError("manifest_invalid", "manifest must be a JSON object");
@@ -239,11 +290,106 @@ function validateManifest(raw: unknown, variant: string): AppearanceManifest {
   return manifest as AppearanceManifest;
 }
 
+/** Does the raw input look like an appearance document (valid or malformed)? */
+function looksLikeDocument(raw: unknown): boolean {
+  const record = maybeJsonObject(raw);
+  if (!record) return false;
+  return (
+    "appearance_id" in record ||
+    "look" in record ||
+    "body" in record ||
+    "garments" in record ||
+    "outfit_id" in record
+  );
+}
+
+/** A validated manifest or appearance document, ready for the adapter. */
+interface ValidatedAppearance {
+  /** What the adapter receives and `getManifest()` remembers (the document itself). */
+  input: StageAppearanceInput;
+  /** The adapter variant the stage mounts. */
+  variant: string;
+  /** Library item id of the mounted look (`documentLookId` / `library_item_id`). */
+  lookId: string | null;
+  /** Authored `views` of the mounted look, when any. */
+  views: unknown;
+  /** Authored `anchors` of the mounted look, when any. */
+  anchors: unknown;
+}
+
+function documentVariantOf(document: AppearanceDocument): string {
+  const look = documentLook(document);
+  return typeof look?.variant === "string" ? look.variant.trim() : "";
+}
+
+function legacyLookId(manifest: AppearanceManifest): string | null {
+  const raw = (manifest as { library_item_id?: unknown }).library_item_id;
+  return typeof raw === "string" && raw.trim() !== "" ? raw.trim() : null;
+}
+
+function documentViewSource(document: AppearanceDocument): { views: unknown; anchors: unknown } {
+  const look = documentLook(document);
+  const authored = look ? maybeJsonObject(look.manifest) : null;
+  return { views: authored?.views, anchors: authored?.anchors };
+}
+
+/** Build the validated form of an appearance document. */
+function validatedDocument(
+  document: AppearanceDocument,
+  raw: unknown,
+  variant: string,
+): ValidatedAppearance {
+  const viewSource = documentViewSource(document);
+  return {
+    // "The adapter receives the document itself": an object input is passed
+    // through untouched; a JSON-string document is decoded first.
+    input: isRecord(raw) ? (raw as AppearanceDocument) : document,
+    variant,
+    lookId: documentLookId(document),
+    views: viewSource.views,
+    anchors: viewSource.anchors,
+  };
+}
+
+/**
+ * Validate an inline input for a stage of `requestedVariant` (empty = derive
+ * the variant from the document). Refuses an invalid document, a document the
+ * chosen adapter cannot render (`documentRenderRefusal`), and a legacy manifest
+ * that does not match (unchanged behaviour).
+ */
+function validateAppearanceInput(raw: unknown, requestedVariant: string): ValidatedAppearance {
+  const document = parseAppearanceDocument(raw);
+  if (document) {
+    const documentVariant = documentVariantOf(document);
+    const wanted = requestedVariant.trim();
+    const chosen = wanted !== "" ? wanted : documentVariant;
+    if (chosen === "") {
+      throw new StageError("manifest_invalid", "appearance document look has no variant");
+    }
+    const refusal = documentRenderRefusal(document, chosen);
+    if (refusal !== null) {
+      throw new StageError("document_unsupported", refusal);
+    }
+    return validatedDocument(document, raw, chosen);
+  }
+  if (looksLikeDocument(raw)) {
+    throw new StageError("manifest_invalid", "appearance document is invalid");
+  }
+  const manifest = validateManifest(raw, requestedVariant);
+  return {
+    input: manifest,
+    variant: manifest.variant,
+    lookId: legacyLookId(manifest),
+    views: manifest.views,
+    anchors: manifest.anchors,
+  };
+}
+
 async function fetchManifest(
   url: string,
   variant: string,
   fetchImpl: StageFetchLike | undefined,
-): Promise<AppearanceManifest> {
+): Promise<ValidatedAppearance> {
   const fetchFn =
     fetchImpl ??
     ((globalThis as { fetch?: StageFetchLike }).fetch as StageFetchLike | undefined);
@@ -271,15 +417,31 @@ async function fetchManifest(
   } catch (cause) {
     throw new StageError("manifest_invalid", "manifest body is not valid JSON", { cause });
   }
-  return validateManifest(body, variant);
+  return validateAppearanceInput(body, variant);
 }
 
 /**
  * Create a stage. Async because the manifest may need fetching and the adapter's
  * `mount`/`loadAppearance` may be async.
+ *
+ * Accepts the legacy stage manifest or an appearance-level document. For a
+ * document the adapter variant is the mounted look's (`look.variant`, or
+ * `body.variant` in form B) unless `options.variant` names one; the adapter
+ * receives the document itself.
  */
 export async function createStage(options: CreateStageOptions): Promise<Stage> {
-  const variant = options.variant?.trim() ?? "";
+  const requestedVariant = options.variant?.trim() ?? "";
+
+  // Validate the input first: an appearance document names its own variant, and
+  // a refusal must happen before an adapter is created or anything is mounted.
+  let initial: ValidatedAppearance | null = null;
+  if (options.manifest !== undefined) {
+    initial = validateAppearanceInput(options.manifest, requestedVariant);
+  } else if (options.manifestUrl) {
+    initial = await fetchManifest(options.manifestUrl, requestedVariant, options.fetchImpl);
+  }
+
+  const variant = initial ? initial.variant : requestedVariant;
   if (variant === "") {
     throw new StageError("adapter_not_registered", "stage variant is required");
   }
@@ -319,7 +481,8 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
   let rendered = state;
   let queue: StageEvent[] = [];
   let warningCount = 0;
-  let manifest: AppearanceManifest | null = null;
+  let manifest: StageAppearanceInput | null = null;
+  let mountedLookId: string | null = null;
   let destroyed = false;
   let running = false;
   let cancelFrame: (() => void) | null = null;
@@ -357,14 +520,38 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
     }
   };
 
-  const confirmManifest = (next: AppearanceManifest): AppearanceManifest =>
-    validateManifest(next, variant);
+  const confirmInput = (next: unknown): ValidatedAppearance => {
+    const document = parseAppearanceDocument(next);
+    if (document) {
+      const refusal = documentRenderRefusal(document, variant);
+      if (refusal !== null) {
+        throw new StageError("document_unsupported", refusal);
+      }
+      return validatedDocument(document, next, variant);
+    }
+    if (looksLikeDocument(next)) {
+      throw new StageError("manifest_invalid", "appearance document is invalid");
+    }
+    const validated = validateManifest(next, variant);
+    return {
+      input: validated,
+      variant,
+      lookId: legacyLookId(validated),
+      views: validated.views,
+      anchors: validated.anchors,
+    };
+  };
 
-  const loadAppearance = async (next: AppearanceManifest): Promise<void> => {
+  const loadAppearance = async (next: StageAppearanceInput): Promise<void> => {
     if (destroyed) throw new StageError("destroyed", "stage was destroyed");
-    const validated = confirmManifest(next);
-    await adapter.loadAppearance(validated);
-    manifest = validated;
+    const validated = confirmInput(next);
+    // The adapter receives the document itself (or the legacy manifest).
+    await adapter.loadAppearance(validated.input);
+    // Re-seed comparison: a look whose `documentLookId` differs from the mounted
+    // one is a new look (the adapter just loaded it); the mounted look id
+    // follows the new input.
+    manifest = validated.input;
+    mountedLookId = validated.lookId;
     viewPresets = resolveViewPresets(validated.views, validated.anchors);
     // Re-resolve the current target against the new manifest's presets: a
     // named target follows the new preset table; explicit geometry is kept.
@@ -397,12 +584,9 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
     }
   };
 
-  // Initial manifest (inline wins over URL).
-  if (options.manifest) {
-    await loadAppearance(options.manifest);
-  } else if (options.manifestUrl) {
-    const fetched = await fetchManifest(options.manifestUrl, variant, options.fetchImpl);
-    await loadAppearance(fetched);
+  // Initial appearance (inline wins over URL).
+  if (initial) {
+    await loadAppearance(initial.input);
   }
 
   if (options.canvas) {
@@ -642,10 +826,11 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
     loadAppearance,
     loadAppearanceUrl: async (url) => {
       const fetched = await fetchManifest(url, variant, options.fetchImpl);
-      await loadAppearance(fetched);
-      return fetched;
+      await loadAppearance(fetched.input);
+      return fetched.input;
     },
     getManifest: () => manifest,
+    getMountedLookId: () => mountedLookId,
     setView: (view, viewOptions = {}) => {
       const payload: {
         view: ViewTarget;

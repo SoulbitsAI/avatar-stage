@@ -5,6 +5,7 @@ export default defineConfig({
     index: "src/index.ts",
     "adapters/sheet/index": "src/adapters/sheet/index.ts",
     "adapters/rive/index": "src/adapters/rive/index.ts",
+    "adapters/vrm/index": "src/adapters/vrm/index.ts",
     testdata: "src/testdata.ts",
   },
   format: ["esm", "cjs"],
@@ -14,10 +15,10 @@ export default defineConfig({
   clean: true,
   treeshake: true,
   platform: "neutral",
-  // The Rive runtime is an optional peer dependency: hosts install it and serve
-  // its wasm. Never bundle it — the adapter reaches it through a dynamic import
-  // that stays a lazy chunk in every host.
-  external: ["@rive-app/canvas-advanced"],
+  // The Rive runtime and the VRM renderer (three + three-vrm) are optional peer
+  // dependencies: hosts install them. Never bundle them — the adapters reach
+  // them through dynamic imports that stay lazy chunks in every host.
+  external: ["@rive-app/canvas-advanced", "three", "three/*", "@pixiv/three-vrm"],
   outExtension({ format }) {
     return { js: format === "cjs" ? ".cjs" : ".js" };
   },

@@ -1,0 +1,282 @@
+/**
+ * Test doubles for the VRM adapter.
+ *
+ * No real `.vrm`/`.glb` and no GL context exist in CI: these fakes implement
+ * the structural scene-graph surface the adapter reads (`VrmNodeLike`,
+ * `VrmSkeletonLike`, `VrmLike`) and record loads, binds, renders and disposal
+ * so tests can assert the bundle-facing behaviour (form S visibility, garment
+ * attach, armature warnings, `hides`, the clothed-outfit guard).
+ */
+
+import type {
+  LoadedVrmModel,
+  VrmBoneLike,
+  VrmLike,
+  VrmModelFormat,
+  VrmModelLoader,
+  VrmNodeLike,
+  VrmSkeletonLike,
+  VrmViewport,
+  VrmViewportFactory,
+} from "../../../src/adapters/vrm/runtime.js";
+
+/** One fake bone. */
+export class FakeBone implements VrmBoneLike {
+  name: string;
+  visible = true;
+
+  constructor(name: string) {
+    this.name = name;
+  }
+}
+
+/** One fake skeleton. */
+export class FakeSkeleton implements VrmSkeletonLike {
+  bones: FakeBone[];
+
+  constructor(boneNames: string[]) {
+    this.bones = boneNames.map((name) => new FakeBone(name));
+  }
+
+  boneNames(): string[] {
+    return this.bones.map((bone) => bone.name);
+  }
+}
+
+/** Options for a fake scene node. */
+export interface FakeNodeOptions {
+  visible?: boolean;
+  skinned?: boolean;
+  skeleton?: FakeSkeleton | null;
+}
+
+/** One fake scene node (three's `Object3D` / `SkinnedMesh` surface). */
+export class FakeNode implements VrmNodeLike {
+  name: string;
+  visible: boolean;
+  children: FakeNode[] = [];
+  parent: FakeNode | null = null;
+  isSkinnedMesh: boolean;
+  skeleton: FakeSkeleton | null;
+  bindMatrix: unknown = { identity: true };
+  bindCalls = 0;
+
+  constructor(name: string, options: FakeNodeOptions = {}) {
+    this.name = name;
+    this.visible = options.visible ?? true;
+    this.isSkinnedMesh = options.skinned ?? false;
+    this.skeleton = options.skeleton ?? null;
+  }
+
+  add(child: VrmNodeLike): void {
+    const node = child as FakeNode;
+    node.parent = this;
+    this.children.push(node);
+  }
+
+  remove(child: VrmNodeLike): void {
+    const node = child as FakeNode;
+    const index = this.children.indexOf(node);
+    if (index >= 0) this.children.splice(index, 1);
+    if (node.parent === this) node.parent = null;
+  }
+
+  bind(skeleton: VrmSkeletonLike, bindMatrix?: unknown): void {
+    this.skeleton = skeleton as FakeSkeleton;
+    if (bindMatrix !== undefined) this.bindMatrix = bindMatrix;
+    this.bindCalls += 1;
+  }
+
+  /** Depth-first lookup by node name (first match). */
+  find(name: string): FakeNode | null {
+    if (this.name === name) return this;
+    for (const child of this.children) {
+      const found = child.find(name);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  /** Every node name in the subtree (depth-first). */
+  names(): string[] {
+    const list: string[] = [this.name];
+    for (const child of this.children) list.push(...child.names());
+    return list;
+  }
+
+  /** Every node in the subtree (depth-first). */
+  all(): FakeNode[] {
+    const list: FakeNode[] = [this];
+    for (const child of this.children) list.push(...child.all());
+    return list;
+  }
+}
+
+/** A fake loaded model spec, keyed by URL in `FakeModelLoader`. */
+export interface FakeModelSpec {
+  root?: FakeNode;
+  vrm?: VrmLike | null;
+  /** Throw from the load (a corrupt file / network failure). */
+  fail?: Error;
+  /** Set when the adapter disposed the model. */
+  disposed?: boolean;
+}
+
+/** A recording model loader: resolves the specs added by URL. */
+export class FakeModelLoader {
+  readonly calls: Array<{ url: string; format: VrmModelFormat }> = [];
+  private readonly specs = new Map<string, FakeModelSpec>();
+
+  add(url: string, spec: FakeModelSpec): this {
+    this.specs.set(url, spec);
+    return this;
+  }
+
+  spec(url: string): FakeModelSpec | undefined {
+    return this.specs.get(url);
+  }
+
+  readonly load: VrmModelLoader = async (url, format) => {
+    this.calls.push({ url, format });
+    const spec = this.specs.get(url);
+    if (!spec) throw new Error(`no fake model registered for ${url}`);
+    if (spec.fail) throw spec.fail;
+    if (!spec.root) throw new Error(`fake model for ${url} has no root`);
+    const model: LoadedVrmModel = {
+      root: spec.root,
+      vrm: spec.vrm ?? null,
+      dispose: () => {
+        spec.disposed = true;
+      },
+    };
+    return model;
+  };
+}
+
+/** A recording viewport (no GL). */
+export class FakeViewport implements VrmViewport {
+  readonly renders: Array<{ root: VrmNodeLike | null; dtSeconds: number }> = [];
+  disposed = false;
+
+  render(root: VrmNodeLike | null, dtSeconds: number): void {
+    this.renders.push({ root, dtSeconds });
+  }
+
+  dispose(): void {
+    this.disposed = true;
+  }
+}
+
+/** A viewport factory that hands back one recording viewport. */
+export function fakeViewportFactory(): { viewport: FakeViewport; factory: VrmViewportFactory } {
+  const viewport = new FakeViewport();
+  return { viewport, factory: () => viewport };
+}
+
+// ---------------------------------------------------------------------------
+// fixtures
+// ---------------------------------------------------------------------------
+
+/** A resolved look document (the engine's `avatarManifestDTO` shape). */
+export function resolvedLook(options: {
+  id: string;
+  variant?: string;
+  manifest?: unknown;
+  assets?: Array<Record<string, unknown>>;
+  name?: string;
+}): Record<string, unknown> {
+  return {
+    library_item_id: options.id,
+    name: options.name ?? options.id,
+    variant: options.variant ?? "vrm",
+    manifest: options.manifest ?? {},
+    provenance: {},
+    assets: options.assets ?? [
+      { id: `${options.id}-model`, kind: "model", mime: "model/gltf-binary", url: `/api/avatar/assets/${options.id}-model` },
+    ],
+  };
+}
+
+/** A model asset entry. */
+export function modelAsset(id: string, url: string, options: { garment?: boolean } = {}): Record<string, unknown> {
+  return {
+    id,
+    kind: "model",
+    mime: "model/gltf-binary",
+    url,
+    ...(options.garment ? { flags: { garment: true } } : {}),
+  };
+}
+
+/** The armature signature shared by the form B fixtures. */
+export const ARMATURE = { bones: ["Hips", "Spine", "Head"], height_m: 1.6, scale: 1.0 };
+
+/** A form R/S appearance document. */
+export function lookDocument(options: {
+  appearanceId?: string;
+  stance?: string;
+  look: Record<string, unknown>;
+  state?: string | null;
+}): Record<string, unknown> {
+  return {
+    appearance_id: options.appearanceId ?? "appearance-1",
+    set_id: "soulbits.test",
+    outfit_id: "default",
+    stance: options.stance ?? "",
+    nsfw: false,
+    disabled: false,
+    look: options.look,
+    body: null,
+    garments: [],
+    state: options.state ?? null,
+  };
+}
+
+/** A form B appearance document. */
+export function bodyDocument(options: {
+  appearanceId?: string;
+  body: Record<string, unknown>;
+  garments: Array<Record<string, unknown>>;
+}): Record<string, unknown> {
+  return {
+    appearance_id: options.appearanceId ?? "appearance-1",
+    set_id: "soulbits.test",
+    outfit_id: "clothed",
+    stance: "",
+    nsfw: false,
+    disabled: false,
+    look: null,
+    body: options.body,
+    garments: options.garments,
+    state: null,
+  };
+}
+
+/** A form B body look whose manifest carries the armature signature. */
+export function bodyLook(options: {
+  id?: string;
+  url?: string;
+  manifest?: Record<string, unknown>;
+} = {}): Record<string, unknown> {
+  const id = options.id ?? "body-1";
+  const url = options.url ?? `/api/avatar/assets/${id}-model`;
+  return resolvedLook({
+    id,
+    manifest: options.manifest ?? { armature: ARMATURE },
+    assets: [modelAsset(`${id}-model`, url)],
+  });
+}
+
+/** A garment look whose manifest carries the armature signature and `hides`. */
+export function garmentLook(options: {
+  id: string;
+  url?: string;
+  manifest?: Record<string, unknown>;
+}): Record<string, unknown> {
+  const url = options.url ?? `/api/avatar/assets/${options.id}-model`;
+  return resolvedLook({
+    id: options.id,
+    manifest: options.manifest ?? { armature: ARMATURE, attach: "skinned" },
+    assets: [modelAsset(`${options.id}-model`, url, { garment: true })],
+  });
+}

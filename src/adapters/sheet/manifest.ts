@@ -44,6 +44,7 @@
  */
 
 import type { AppearanceManifest } from "../../adapter.js";
+import type { AppearanceDocument } from "../../document.js";
 import { matchAvailableKey, splitCompoundKey } from "../../keys.js";
 import { resolveViewPresets, type ViewPresets } from "../../view.js";
 
@@ -137,7 +138,18 @@ interface AssetRecord {
  */
 function collectAssets(source: unknown): Map<string, AssetRecord> {
   const index = new Map<string, AssetRecord>();
-  const list = isRecord(source) && Array.isArray(source.assets) ? source.assets : [];
+  const decoded = maybeJson(source);
+  const record = isRecord(decoded) ? decoded : null;
+  const look = record ? maybeJson(record.look) : null;
+  // Resolved assets sit on the resolved look (`source.assets`) or, for an
+  // appearance document (§10), on its mounted look (`source.look.assets`).
+  const list = record
+    ? Array.isArray(record.assets)
+      ? record.assets
+      : isRecord(look) && Array.isArray(look.assets)
+        ? look.assets
+        : []
+    : [];
   for (const item of list) {
     if (!isRecord(item)) continue;
     const url = asString(item.url);
@@ -336,6 +348,20 @@ function findEntriesDocument(source: unknown): { doc: unknown; backgroundToken: 
     if (sheet.entries !== undefined) return { doc: sheet.entries, backgroundToken: sheetToken };
   }
 
+  // 4. Appearance document (§10): the mounted look is `look`, whose authored
+  // manifest is `look.manifest` (object *or* JSON string).
+  const look = maybeJson(source.look);
+  if (isRecord(look)) {
+    if (look.entries !== undefined) return { doc: look.entries, backgroundToken };
+    const lookManifest = maybeJson(look.manifest);
+    if (isRecord(lookManifest)) {
+      const lookToken = asString(lookManifest.background_token) ?? backgroundToken;
+      if (lookManifest.entries !== undefined) {
+        return { doc: lookManifest.entries, backgroundToken: lookToken };
+      }
+    }
+  }
+
   return null;
 }
 
@@ -351,6 +377,18 @@ function findViewsDocument(source: unknown): Record<string, unknown> {
   const sheet = maybeJson(doc.sheet);
   if (isRecord(sheet) && (sheet.views !== undefined || sheet.anchors !== undefined)) {
     return sheet;
+  }
+  // Appearance document (§10): the mounted look / its authored manifest.
+  const look = maybeJson(doc.look);
+  if (isRecord(look)) {
+    if (look.views !== undefined || look.anchors !== undefined) return look;
+    const lookManifest = maybeJson(look.manifest);
+    if (
+      isRecord(lookManifest) &&
+      (lookManifest.views !== undefined || lookManifest.anchors !== undefined)
+    ) {
+      return lookManifest;
+    }
   }
   return doc;
 }
@@ -378,10 +416,14 @@ export function parseSheetManifest(source: unknown): SheetManifest {
   }
 
   const object = isRecord(doc) ? doc : {};
+  const look = maybeJson(object.look);
   const viewsDoc = findViewsDocument(doc);
   return {
-    id: asString(object.id) ?? null,
-    libraryItemId: asString(object.library_item_id) ?? null,
+    id: asString(object.id) ?? asString(object.appearance_id) ?? null,
+    libraryItemId:
+      asString(object.library_item_id) ??
+      (isRecord(look) ? asString(look.library_item_id) : null) ??
+      null,
     backgroundToken: found?.backgroundToken ?? null,
     entries: map,
     views: resolveViewPresets(viewsDoc.views, viewsDoc.anchors),
@@ -390,8 +432,13 @@ export function parseSheetManifest(source: unknown): SheetManifest {
   };
 }
 
-/** Convenience: parse a host `AppearanceManifest` (variant-owned fields included). */
-export function parseSheetAppearance(manifest: AppearanceManifest): SheetManifest {
+/**
+ * Convenience: parse a host `AppearanceManifest` or the appearance-level
+ * document (variant-owned fields included).
+ */
+export function parseSheetAppearance(
+  manifest: AppearanceManifest | AppearanceDocument,
+): SheetManifest {
   return parseSheetManifest(manifest);
 }
 

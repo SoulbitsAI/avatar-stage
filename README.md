@@ -456,6 +456,22 @@ wiring is pending.
 
 ## Version history
 
+- **0.3.0** — appearance-level document and VRM adapter: the appearance document
+  type (`AppearanceDocument`, outfit forms R/S/B, `parseAppearanceDocument`,
+  `documentForm`/`documentLook`/`documentLookId`, `documentRenderRefusal`); the
+  VRM adapter entry point (`@soulbitsai/avatar-stage/adapters/vrm`, registers
+  the `vrm` variant; forms R/S load `look`, form S applies
+  `outfit_states[state]` and switches state without reloading the model, form B
+  loads `body` + `garments` with armature comparison, skinned attach, `hides`
+  and `removeGarment`); `createStage` / `stage.loadAppearance` accept either the
+  legacy manifest (unchanged) or the appearance document as fetched (adapter
+  variant from `look.variant`/`body.variant`, typed refusal before anything is
+  mounted, `getMountedLookId` for the re-seed comparison); `APPEARANCE_UPDATE`
+  re-seeds from a document's `look.library_item_id`/`body.library_item_id`; the
+  form S default state is the `outfit_states` `"default"` key when it exists
+  (no `defaultState`/`default_state` lookup and no "first declared state"
+  fallback — without it no state is applied and authored node visibility is
+  kept); `three` and `@pixiv/three-vrm` as optional peer dependencies.
 - **0.2.0** — view contract: manifest `views` grammar (defaults `body`/`face`,
   `anchors` derivation, backwards compatible with manifests without `views`),
   `StageAdapter.setView` + Rive align-frame transform + sheet explicit

@@ -26,6 +26,7 @@ import {
   type UtterancePayload,
   type ViewChangePayload,
 } from "./events.js";
+import { documentLookId, parseAppearanceDocument } from "./document.js";
 import { normalizeViseme, type Viseme } from "./viseme.js";
 import {
   VIEW_BODY_NAME,
@@ -433,9 +434,18 @@ export function reduce(state: AvatarStageState, event: StageEvent): AvatarStageS
             generatedImageRef: payload.preview.generated_image_ref ?? null,
           }
         : null;
+      // Re-seed path (AvatarBundleSpec.md §10): a stance that resolves to
+      // another look re-seeds the stage with that look's document before the
+      // stance is dispatched. When the payload carries the appearance-level
+      // document (`look`/`body`), its `appearance_id` is the appearance row and
+      // the mounted look is `look.library_item_id` (or `body.library_item_id`
+      // in form B). The legacy payload has no document and keeps its shape:
+      // `appearance_id` is the design (library item) id.
+      const document = parseAppearanceDocument(payload as unknown);
+      const documentLookIdValue = document ? documentLookId(document) : null;
       const next: StageAppearanceState = {
         bindingId: payload.binding_id ?? appearanceId,
-        libraryItemId: appearanceId,
+        libraryItemId: documentLookIdValue ?? appearanceId,
         label: state.appearance?.label ?? "",
         visibility: state.appearance?.visibility ?? "",
         expressionKeys: state.appearance?.expressionKeys ?? [],
