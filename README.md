@@ -456,6 +456,15 @@ wiring is pending.
 
 ## Version history
 
+- **0.3.2** — VRM mounts into a container and never reports ready with nothing
+  to draw: `defaultVrmViewportFactory` accepts a container element
+  (`ownerDocument.createElement('canvas')` appended to the target, backed at
+  `clientWidth`/`clientHeight` × `devicePixelRatio`, removed on `dispose()`; a
+  canvas target is used unchanged and left alone on `dispose()`) and follows
+  the canvas size between renders (`setSize(width, height, false)` + camera
+  aspect/`updateProjectionMatrix`); `VrmAdapter.mount` throws
+  `VrmAdapterError("mount_failed")` naming the missing WebGL2 canvas when the
+  viewport factory returns `null`.
 - **0.3.1** — VRM adapter authenticated bytes fetch: `VrmBytesFetch`
   (`(url: string) => Promise<Response>`, the Rive adapter's `fetchBytes` shape)
   and an optional third parameter on `loadVrmModel(url, format, { fetchBytes })`

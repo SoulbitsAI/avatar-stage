@@ -206,33 +206,128 @@ export async function loadVrmModel(
 /** The default model loader (three + three-vrm, lazily imported). */
 export const defaultVrmModelLoader: VrmModelLoader = (url, format) => loadVrmModel(url, format);
 
+/** A canvas-like mount target (an `HTMLCanvasElement` or an `OffscreenCanvas`). */
+interface CanvasLikeTarget {
+  getContext?: (type: string) => unknown;
+  width?: number;
+  height?: number;
+  parentNode?: { removeChild?: (child: unknown) => unknown } | null;
+}
+
+/** A container-like mount target (an element the viewport appends its own canvas to). */
+interface ContainerLikeTarget {
+  ownerDocument?: {
+    createElement?: (tag: string) => unknown;
+    defaultView?: { devicePixelRatio?: number } | null;
+  };
+  appendChild?: (child: unknown) => unknown;
+  clientWidth?: number;
+  clientHeight?: number;
+}
+
+/** A positive finite number, else null. */
+function positiveNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+/** Detach a viewport-owned canvas from its parent (never throws). */
+function removeOwnedCanvas(canvas: CanvasLikeTarget): void {
+  const parent = canvas.parentNode;
+  if (parent && typeof parent.removeChild === "function") {
+    try {
+      parent.removeChild(canvas);
+    } catch {
+      // teardown must never throw
+    }
+  }
+}
+
+/** Renderer surface the default viewport drives (the parts it calls). */
+interface VrmRendererLike {
+  setSize(width: number, height: number, updateStyle?: boolean): void;
+  render(scene: unknown, camera: unknown): void;
+  dispose(): void;
+}
+
+/** Camera surface the default viewport drives (aspect follows the canvas size). */
+interface VrmCameraLike {
+  aspect?: number;
+  updateProjectionMatrix?: () => void;
+}
+
 /**
- * The default renderer shell: a three `WebGLRenderer` when the mount target
- * exposes a WebGL2 context, `null` otherwise (no GL in CI, or a host that
- * renders the scene itself). The renderer is created lazily on the first
- * frame; the full camera/lighting/preset work is phase 7-1/7-2.
+ * The default renderer shell: a three `WebGLRenderer` when a WebGL2 canvas is
+ * available, `null` otherwise (no GL in CI, or a host that renders the scene
+ * itself). The mount target may be a canvas (an `HTMLCanvasElement` /
+ * `OffscreenCanvas`, used as-is) or a container element: a canvas is created
+ * through `target.ownerDocument.createElement("canvas")`, appended to the
+ * target and owned by the viewport (sized from the target's `clientWidth`/
+ * `clientHeight` × `devicePixelRatio`, fallback 512 × 1), and removed from its
+ * parent on `dispose()`. A passed-in canvas is left alone on `dispose()`.
+ *
+ * The renderer is created lazily on the first frame; the full
+ * camera/lighting/preset work is phase 7-1/7-2. `render()` follows the
+ * canvas's backing-store size: when the canvas's `width`/`height` change, the
+ * renderer is re-sized (`setSize(width, height, false)`) and the camera aspect
+ * updated, so a host that keeps the backing store in sync with the layout gets
+ * a correctly sized picture without a remount.
  */
 export function defaultVrmViewportFactory(target: StageMountTarget): VrmViewport | null {
-  const canvas = target as {
-    getContext?: (type: string) => unknown;
-    width?: number;
-    height?: number;
-  };
-  if (!canvas || typeof canvas.getContext !== "function") return null;
+  if (!target) return null;
+  const candidate = target as unknown as CanvasLikeTarget & ContainerLikeTarget;
+
+  let canvas: CanvasLikeTarget;
+  let ownedCanvas: CanvasLikeTarget | null = null;
+
+  if (typeof candidate.getContext === "function") {
+    canvas = candidate;
+  } else {
+    const doc = candidate.ownerDocument;
+    if (typeof candidate.appendChild !== "function" || !doc || typeof doc.createElement !== "function") {
+      return null;
+    }
+    let created: unknown = null;
+    try {
+      created = doc.createElement("canvas");
+    } catch {
+      created = null;
+    }
+    const createdCanvas = created as CanvasLikeTarget | null;
+    if (!createdCanvas || typeof createdCanvas.getContext !== "function") return null;
+    try {
+      candidate.appendChild(created);
+    } catch {
+      return null;
+    }
+    canvas = createdCanvas;
+    ownedCanvas = createdCanvas;
+    // Backing store at creation: layout size × devicePixelRatio (fallbacks 512, 1).
+    const dpr = positiveNumber(doc.defaultView?.devicePixelRatio) ?? 1;
+    const width = Math.max(1, Math.round((positiveNumber(candidate.clientWidth) ?? 512) * dpr));
+    const height = Math.max(1, Math.round((positiveNumber(candidate.clientHeight) ?? 512) * dpr));
+    canvas.width = width;
+    canvas.height = height;
+  }
+
   let context: unknown = null;
   try {
-    context = canvas.getContext("webgl2");
+    context = canvas.getContext!("webgl2");
   } catch {
     context = null;
   }
-  if (!context) return null;
+  if (!context) {
+    if (ownedCanvas) removeOwnedCanvas(ownedCanvas);
+    return null;
+  }
 
   let disposed = false;
   let pending: Promise<void> | null = null;
-  let renderer: { render(scene: unknown, camera: unknown): void; dispose(): void } | null = null;
+  let renderer: VrmRendererLike | null = null;
   let scene: { add(object: unknown): void; remove(object: unknown): void } | null = null;
-  let camera: unknown = null;
+  let camera: VrmCameraLike | null = null;
   let attached: unknown = null;
+  let lastWidth = 0;
+  let lastHeight = 0;
 
   const ensure = (): Promise<void> => {
     if (!pending) {
@@ -242,9 +337,11 @@ export function defaultVrmViewportFactory(target: StageMountTarget): VrmViewport
           canvas: canvas as unknown as HTMLCanvasElement,
           context: context as WebGL2RenderingContext,
         });
-        const width = typeof canvas.width === "number" && canvas.width > 0 ? canvas.width : 512;
-        const height = typeof canvas.height === "number" && canvas.height > 0 ? canvas.height : 512;
+        const width = positiveNumber(canvas.width) ?? 512;
+        const height = positiveNumber(canvas.height) ?? 512;
         created.setSize(width, height, false);
+        lastWidth = width;
+        lastHeight = height;
         const nextScene = new THREE.Scene();
         const nextCamera = new THREE.PerspectiveCamera(30, width / height, 0.1, 100);
         nextCamera.position.set(0, 1.0, 3.2);
@@ -265,6 +362,29 @@ export function defaultVrmViewportFactory(target: StageMountTarget): VrmViewport
     return pending;
   };
 
+  /** Follow the canvas's backing-store size (the host may resize it between frames). */
+  const syncCanvasSize = (): void => {
+    const width = positiveNumber(canvas.width);
+    const height = positiveNumber(canvas.height);
+    if (width === null || height === null) return;
+    if (width === lastWidth && height === lastHeight) return;
+    lastWidth = width;
+    lastHeight = height;
+    try {
+      renderer?.setSize(width, height, false);
+    } catch {
+      // a renderer stub without setSize: nothing to resize
+    }
+    if (camera) {
+      try {
+        camera.aspect = width / height;
+        camera.updateProjectionMatrix?.();
+      } catch {
+        // a camera stub without updateProjectionMatrix: aspect kept as set
+      }
+    }
+  };
+
   return {
     render(root) {
       if (disposed || !root) return;
@@ -272,6 +392,7 @@ export function defaultVrmViewportFactory(target: StageMountTarget): VrmViewport
         void ensure().catch(() => {});
         return;
       }
+      syncCanvasSize();
       if (attached !== root) {
         if (attached) scene?.remove(attached);
         scene?.add(root);
@@ -284,10 +405,18 @@ export function defaultVrmViewportFactory(target: StageMountTarget): VrmViewport
       disposed = true;
       if (attached) scene?.remove(attached);
       attached = null;
-      renderer?.dispose();
+      try {
+        renderer?.dispose();
+      } catch {
+        // teardown must never throw
+      }
       renderer = null;
       scene = null;
       camera = null;
+      if (ownedCanvas) {
+        removeOwnedCanvas(ownedCanvas);
+        ownedCanvas = null;
+      }
     },
   };
 }

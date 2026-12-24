@@ -276,15 +276,28 @@ export class VrmAdapter implements StageAdapter {
 
   async mount(target: StageMountTarget, _state: AvatarStageState): Promise<void> {
     this.assertAlive();
-    this.mounted = true;
+    let viewport: VrmViewport | null;
     try {
-      this.viewport = this.viewportFactory(target);
+      viewport = this.viewportFactory(target);
     } catch (cause) {
       this.viewport = null;
+      this.mounted = false;
       throw new VrmAdapterError("mount_failed", "the VRM renderer failed to initialize", {
         cause,
       });
     }
+    if (!viewport) {
+      // A blank stage must never reach ready: without a WebGL2 canvas there is
+      // nothing to draw.
+      this.viewport = null;
+      this.mounted = false;
+      throw new VrmAdapterError(
+        "mount_failed",
+        "no WebGL2 canvas: the VRM renderer needs a WebGL2 canvas on the mount target, or a container element it can append a canvas to",
+      );
+    }
+    this.viewport = viewport;
+    this.mounted = true;
     this.render(0);
   }
 
