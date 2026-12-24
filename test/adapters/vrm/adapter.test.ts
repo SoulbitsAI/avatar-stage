@@ -394,13 +394,15 @@ describe("VrmAdapter — form B", () => {
   });
 
   it("a failing clothed outfit also clears a previously loaded outfit", async () => {
-    const { adapter, loader } = makeAdapter();
+    const { adapter, loader, viewport } = makeAdapter();
     const firstBody = bodyRoot();
     loader.add("/api/avatar/assets/body-1-model", { root: firstBody.root });
     await adapter.loadAppearance(
       asManifest(bodyDocument({ body: bodyLook(), garments: [] })),
     );
     expect(adapter.getSceneRoot()).toBe(firstBody.root);
+    await adapter.mount(TARGET, STATE);
+    expect(viewport.renders.at(-1)?.root).toBe(firstBody.root);
 
     const secondBody = bodyRoot();
     loader.add("/api/avatar/assets/body-2-model", { root: secondBody.root });
@@ -417,6 +419,8 @@ describe("VrmAdapter — form B", () => {
     ).rejects.toMatchObject({ code: "garment_load_failed" });
     expect(adapter.getSceneRoot()).toBeNull();
     expect(adapter.getDiagnostics().status).toBe("failed");
+    // The cleared scene was drawn: the previous root is no longer on screen.
+    expect(viewport.renders.at(-1)?.root).toBeNull();
   });
 
   it("cover: a body node named by one worn garment is hidden and shown again when that garment is removed", async () => {

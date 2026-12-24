@@ -347,19 +347,34 @@ describe("stage accepts the appearance document directly", () => {
     stage.destroy();
   });
 
-  it("loadAppearance refuses a document the stage adapter cannot render, changing nothing", async () => {
+  it("loadAppearance with an unregistered document variant rejects and leaves the current adapter untouched", async () => {
     const { adapter } = installRecording("rive");
     const docA = formR();
 
     const stage = await createStage({ manifest: docA as never, now: () => 0 });
+    // A form B document names its own variant (`body.variant` = vrm); no vrm
+    // adapter is registered here, so the load is refused before any swap.
     await expect(stage.loadAppearance(formB() as never)).rejects.toMatchObject({
       name: "StageError",
-      code: "document_unsupported",
+      code: "adapter_not_registered",
     });
 
     expect(adapter.loads).toEqual([docA]);
+    expect(stage.adapter).toBe(adapter);
+    expect(stage.variant).toBe("rive");
     expect(stage.getManifest()).toBe(docA);
     expect(stage.getMountedLookId()).toBe("look-front");
+
+    // A document whose own variant cannot render its form (form B with a rive
+    // body) is refused outright.
+    const brokenFormB = formB();
+    (brokenFormB.body as Record<string, unknown>).variant = "rive";
+    await expect(stage.loadAppearance(brokenFormB as never)).rejects.toMatchObject({
+      name: "StageError",
+      code: "document_unsupported",
+    });
+    expect(adapter.loads).toEqual([docA]);
+    expect(stage.adapter).toBe(adapter);
     stage.destroy();
   });
 

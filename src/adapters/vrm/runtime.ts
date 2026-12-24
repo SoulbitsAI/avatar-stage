@@ -249,10 +249,20 @@ interface VrmRendererLike {
   dispose(): void;
 }
 
-/** Camera surface the default viewport drives (aspect follows the canvas size). */
+/** Camera surface the default viewport drives (aspect and framing). */
 interface VrmCameraLike {
   aspect?: number;
+  fov?: number;
+  position?: { set?: (x: number, y: number, z: number) => void };
+  lookAt?: (...args: number[]) => void;
   updateProjectionMatrix?: () => void;
+}
+
+/** The `Box3` surface used to frame an attached root (three's `Box3`). */
+interface VrmBoxLike {
+  isEmpty?: () => boolean;
+  getSize?: (target: unknown) => { x?: number; y?: number; z?: number } | null;
+  getCenter?: (target: unknown) => { x?: number; y?: number; z?: number } | null;
 }
 
 /**
@@ -265,12 +275,19 @@ interface VrmCameraLike {
  * `clientHeight` × `devicePixelRatio`, fallback 512 × 1), and removed from its
  * parent on `dispose()`. A passed-in canvas is left alone on `dispose()`.
  *
- * The renderer is created lazily on the first frame; the full
- * camera/lighting/preset work is phase 7-1/7-2. `render()` follows the
- * canvas's backing-store size: when the canvas's `width`/`height` change, the
- * renderer is re-sized (`setSize(width, height, false)`) and the camera aspect
- * updated, so a host that keeps the backing store in sync with the layout gets
- * a correctly sized picture without a remount.
+ * The renderer is created lazily on the first non-null root; once it exists,
+ * `render(null)` detaches the previous root and draws the empty scene, so a
+ * failed or cleared load never leaves a stale frame on the canvas. `render()`
+ * follows the canvas's backing-store size: when the canvas's `width`/`height`
+ * change, the renderer is re-sized (`setSize(width, height, false)`) and the
+ * camera aspect updated, so a host that keeps the backing store in sync with
+ * the layout gets a correctly sized picture without a remount.
+ *
+ * When a root is attached (or the attached root changes), the camera is framed
+ * from the root's bounds (`Box3().setFromObject(root)`): the box's full height
+ * with a 10 % margin above and below, camera at the box centre's x/y on the
+ * +Z side (the models face +Z). An empty box (or one with no height) keeps the
+ * current camera. The full camera/lighting/preset work is phase 7-1/7-2.
  */
 export function defaultVrmViewportFactory(target: StageMountTarget): VrmViewport | null {
   if (!target) return null;
@@ -322,6 +339,7 @@ export function defaultVrmViewportFactory(target: StageMountTarget): VrmViewport
 
   let disposed = false;
   let pending: Promise<void> | null = null;
+  let threeModule: typeof import("three") | null = null;
   let renderer: VrmRendererLike | null = null;
   let scene: { add(object: unknown): void; remove(object: unknown): void } | null = null;
   let camera: VrmCameraLike | null = null;
@@ -333,6 +351,7 @@ export function defaultVrmViewportFactory(target: StageMountTarget): VrmViewport
     if (!pending) {
       pending = (async () => {
         const THREE = await import("three");
+        threeModule = THREE;
         const created = new THREE.WebGLRenderer({
           canvas: canvas as unknown as HTMLCanvasElement,
           context: context as WebGL2RenderingContext,
@@ -385,18 +404,72 @@ export function defaultVrmViewportFactory(target: StageMountTarget): VrmViewport
     }
   };
 
+  /**
+   * Frame an attached root from its bounds: fit the box's full height with a
+   * 10 % margin above and below, camera at the box centre's x/y on the +Z side
+   * at `distance = (height / 2 × 1.1) / tan(fov / 2)`, looking at the centre.
+   * An empty box (or one with no height) keeps the current camera.
+   */
+  const frameRoot = (root: VrmNodeLike): void => {
+    const three = threeModule;
+    if (!three || !camera) return;
+    if (typeof three.Box3 !== "function" || typeof three.Vector3 !== "function") return;
+    let box: VrmBoxLike | null = null;
+    try {
+      box = new three.Box3().setFromObject(root as unknown as import("three").Object3D) as unknown as VrmBoxLike;
+    } catch {
+      box = null;
+    }
+    if (!box || typeof box.isEmpty !== "function" || box.isEmpty()) return;
+    const size = box.getSize?.(new three.Vector3());
+    const height = size?.y;
+    if (typeof height !== "number" || !Number.isFinite(height) || height <= 0) return;
+    const center = box.getCenter?.(new three.Vector3());
+    const cx = center?.x;
+    const cy = center?.y;
+    const cz = center?.z;
+    if (
+      typeof cx !== "number" ||
+      typeof cy !== "number" ||
+      typeof cz !== "number" ||
+      !Number.isFinite(cx) ||
+      !Number.isFinite(cy) ||
+      !Number.isFinite(cz)
+    ) {
+      return;
+    }
+    const fovDeg = typeof camera.fov === "number" && camera.fov > 0 ? camera.fov : 30;
+    const halfFovRad = (fovDeg * Math.PI) / 360;
+    const distance = ((height / 2) * 1.1) / Math.tan(halfFovRad);
+    if (!Number.isFinite(distance) || distance <= 0) return;
+    camera.position?.set?.(cx, cy, cz + distance);
+    camera.lookAt?.(cx, cy, cz);
+  };
+
   return {
     render(root) {
-      if (disposed || !root) return;
+      if (disposed) return;
       if (!renderer) {
-        void ensure().catch(() => {});
+        // Lazy renderer creation only when there is something to draw.
+        if (root) void ensure().catch(() => {});
         return;
       }
       syncCanvasSize();
+      if (!root) {
+        // No root (a failed or cleared load): detach the previous root and draw
+        // the now-empty scene so no stale frame stays on the canvas.
+        if (attached) {
+          scene?.remove(attached);
+          attached = null;
+        }
+        renderer.render(scene, camera);
+        return;
+      }
       if (attached !== root) {
         if (attached) scene?.remove(attached);
         scene?.add(root);
         attached = root;
+        frameRoot(root);
       }
       renderer.render(scene, camera);
     },

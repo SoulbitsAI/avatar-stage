@@ -46,18 +46,80 @@ const mocks = vi.hoisted(() => {
   }
 
   class MockCamera {
+    fov: number;
     aspect: number;
-    position = { set: vi.fn() };
-    lookAt = vi.fn();
     projectionUpdates = 0;
+    positionSetCalls: Array<[number, number, number]> = [];
+    lookAtCalls: number[][] = [];
+    position: { x: number; y: number; z: number; set: (x: number, y: number, z: number) => void };
+    lookAt: (...args: number[]) => void;
 
-    constructor(_fov: number, aspect: number) {
+    constructor(fov: number, aspect: number) {
+      this.fov = fov;
       this.aspect = aspect;
+      this.position = {
+        x: 0,
+        y: 0,
+        z: 0,
+        set: (x: number, y: number, z: number) => {
+          this.position.x = x;
+          this.position.y = y;
+          this.position.z = z;
+          this.positionSetCalls.push([x, y, z]);
+        },
+      };
+      this.lookAt = (...args: number[]) => {
+        this.lookAtCalls.push(args);
+      };
       state.cameras.push(this);
     }
 
     updateProjectionMatrix(): void {
       this.projectionUpdates += 1;
+    }
+  }
+
+  class MockVector3 {
+    constructor(
+      public x = 0,
+      public y = 0,
+      public z = 0,
+    ) {}
+  }
+
+  class MockBox3 {
+    min = new MockVector3();
+    max = new MockVector3();
+    private empty = true;
+
+    setFromObject(object: unknown): this {
+      const spec = state.boxes.get(object as object);
+      if (!spec || spec.empty) {
+        this.empty = true;
+        return this;
+      }
+      this.empty = false;
+      this.min = new MockVector3(...spec.min);
+      this.max = new MockVector3(...spec.max);
+      return this;
+    }
+
+    isEmpty(): boolean {
+      return this.empty;
+    }
+
+    getSize(target: MockVector3): MockVector3 {
+      target.x = this.max.x - this.min.x;
+      target.y = this.max.y - this.min.y;
+      target.z = this.max.z - this.min.z;
+      return target;
+    }
+
+    getCenter(target: MockVector3): MockVector3 {
+      target.x = (this.min.x + this.max.x) / 2;
+      target.y = (this.min.y + this.max.y) / 2;
+      target.z = (this.min.z + this.max.z) / 2;
+      return target;
     }
   }
 
@@ -76,11 +138,14 @@ const mocks = vi.hoisted(() => {
     ) {}
   }
 
+  type BoxSpec = { min: [number, number, number]; max: [number, number, number]; empty?: boolean };
+
   const state = {
     renderers: [] as MockRenderer[],
     cameras: [] as MockCamera[],
     scenes: [] as MockScene[],
     events: [] as string[],
+    boxes: new Map<object, BoxSpec>(),
   };
 
   return {
@@ -88,6 +153,8 @@ const mocks = vi.hoisted(() => {
     MockRenderer,
     MockScene,
     MockCamera,
+    MockVector3,
+    MockBox3,
     MockAmbientLight,
     MockDirectionalLight,
   };
@@ -97,6 +164,8 @@ vi.mock("three", () => ({
   WebGLRenderer: mocks.MockRenderer,
   Scene: mocks.MockScene,
   PerspectiveCamera: mocks.MockCamera,
+  Vector3: mocks.MockVector3,
+  Box3: mocks.MockBox3,
   AmbientLight: mocks.MockAmbientLight,
   DirectionalLight: mocks.MockDirectionalLight,
 }));
@@ -146,6 +215,7 @@ beforeEach(() => {
   mocks.state.cameras.length = 0;
   mocks.state.scenes.length = 0;
   mocks.state.events.length = 0;
+  mocks.state.boxes.clear();
 });
 
 describe("defaultVrmViewportFactory", () => {
@@ -297,6 +367,127 @@ describe("defaultVrmViewportFactory", () => {
     viewport.render(root as never, 32);
     expect(renderer.sizes).toHaveLength(2);
     expect(camera.projectionUpdates).toBe(1);
+  });
+
+  it("render(null) removes the attached root and renders the empty scene; after dispose nothing draws", async () => {
+    const { canvas } = fakeCanvas({ width: 320, height: 240 });
+    const viewport = defaultVrmViewportFactory(canvas as never)!;
+    const root = { name: "ModelRoot" };
+
+    viewport.render(root as never, 0);
+    await waitForRenderer();
+    viewport.render(root as never, 16);
+    const renderer = mocks.state.renderers[0]!;
+    expect(renderer.renders).toHaveLength(1);
+    const scene = renderer.renders[0]!.scene as { objects: unknown[] };
+    expect(scene.objects).toContain(root);
+
+    // A failed/cleared load: the previous root is detached and the (now empty)
+    // scene is drawn so the canvas keeps no stale frame.
+    viewport.render(null, 32);
+    expect(scene.objects).not.toContain(root);
+    expect(renderer.renders).toHaveLength(2);
+    expect(renderer.renders[1]!.scene).toBe(renderer.renders[0]!.scene);
+    expect((renderer.renders[1]!.scene as { objects: unknown[] }).objects).not.toContain(root);
+
+    // Disposed: neither a root nor null draws anything.
+    viewport.dispose();
+    const drawsBefore = renderer.renders.length;
+    viewport.render(root as never, 48);
+    viewport.render(null, 64);
+    expect(renderer.renders).toHaveLength(drawsBefore);
+  });
+
+  it("keeps the lazy renderer creation for a non-null root only (render(null) creates nothing)", async () => {
+    const { canvas } = fakeCanvas({ width: 320, height: 240 });
+    const viewport = defaultVrmViewportFactory(canvas as never)!;
+    viewport.render(null, 0);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(mocks.state.renderers).toHaveLength(0);
+    viewport.dispose();
+  });
+
+  it("frames an attached root from its bounds: full height with 10 % margin above and below", async () => {
+    const { canvas } = fakeCanvas({ width: 320, height: 240 });
+    const root = { name: "Body" };
+    mocks.state.boxes.set(root, { min: [0, 0, 0], max: [0, 1.6, 0] });
+    const viewport = defaultVrmViewportFactory(canvas as never)!;
+
+    viewport.render(root as never, 0);
+    await waitForRenderer();
+    viewport.render(root as never, 16);
+
+    const camera = mocks.state.cameras[0]!;
+    expect(camera.lookAtCalls.at(-1)).toEqual([0, 0.8, 0]);
+    const [x, y, z] = camera.positionSetCalls.at(-1)!;
+    expect(x).toBe(0);
+    expect(y).toBeCloseTo(0.8, 9);
+    const halfFov = (30 * Math.PI) / 360;
+    const distance = z - 0; // box centre z = 0
+    expect(distance).toBeCloseTo(((1.6 / 2) * 1.1) / Math.tan(halfFov), 6);
+    const halfVisible = distance * Math.tan(halfFov);
+    // Visible vertical extent at the box plane covers at least -0.08 m to 1.68 m.
+    expect(y - halfVisible).toBeLessThanOrEqual(-0.08 + 1e-6);
+    expect(y + halfVisible).toBeGreaterThanOrEqual(1.68 - 1e-6);
+    expect(y - halfVisible).toBeCloseTo(-0.08, 6);
+    expect(y + halfVisible).toBeCloseTo(1.68, 6);
+    viewport.dispose();
+  });
+
+  it("keeps the default camera for an empty box or one with no size", async () => {
+    const { canvas } = fakeCanvas({ width: 320, height: 240 });
+    const empty = { name: "Empty" };
+    const zero = { name: "Zero" };
+    mocks.state.boxes.set(empty, { min: [0, 0, 0], max: [0, 0, 0], empty: true });
+    mocks.state.boxes.set(zero, { min: [0, 0, 0], max: [0, 0, 0] });
+    const viewport = defaultVrmViewportFactory(canvas as never)!;
+
+    viewport.render(empty as never, 0);
+    await waitForRenderer();
+    viewport.render(empty as never, 16);
+    const camera = mocks.state.cameras[0]!;
+    // Only the initial default setup touched the camera.
+    expect(camera.positionSetCalls).toEqual([[0, 1.0, 3.2]]);
+    expect(camera.lookAtCalls).toEqual([[0, 0.9, 0]]);
+
+    // A non-empty box with zero height has no size: still the default camera.
+    viewport.render(zero as never, 32);
+    expect(camera.positionSetCalls).toEqual([[0, 1.0, 3.2]]);
+    expect(camera.lookAtCalls).toEqual([[0, 0.9, 0]]);
+    viewport.dispose();
+  });
+
+  it("re-frames when the attached root changes and keeps the camera for an empty box", async () => {
+    const { canvas } = fakeCanvas({ width: 320, height: 240 });
+    const tall = { name: "Tall" };
+    const short = { name: "Short" };
+    const empty = { name: "Empty" };
+    mocks.state.boxes.set(tall, { min: [0, 0, 0], max: [0, 1.6, 0] });
+    mocks.state.boxes.set(short, { min: [0, 0, 0], max: [0, 1.0, 0] });
+    mocks.state.boxes.set(empty, { min: [0, 0, 0], max: [0, 0, 0], empty: true });
+    const viewport = defaultVrmViewportFactory(canvas as never)!;
+
+    viewport.render(tall as never, 0);
+    await waitForRenderer();
+    viewport.render(tall as never, 8);
+    const camera = mocks.state.cameras[0]!;
+    expect(camera.lookAtCalls.at(-1)).toEqual([0, 0.8, 0]);
+
+    // The same root again: no new framing.
+    const positionCalls = camera.positionSetCalls.length;
+    viewport.render(tall as never, 16);
+    expect(camera.positionSetCalls).toHaveLength(positionCalls);
+
+    // A changed root is framed from its own bounds.
+    viewport.render(short as never, 24);
+    expect(camera.lookAtCalls.at(-1)).toEqual([0, 0.5, 0]);
+
+    // An empty box keeps the current camera.
+    const before = camera.positionSetCalls.length;
+    viewport.render(empty as never, 32);
+    expect(camera.positionSetCalls).toHaveLength(before);
+    expect(camera.lookAtCalls.at(-1)).toEqual([0, 0.5, 0]);
+    viewport.dispose();
   });
 });
 

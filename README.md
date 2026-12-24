@@ -456,6 +456,21 @@ wiring is pending.
 
 ## Version history
 
+- **0.3.3** — VRM clearing, framing and cross-variant appearance swaps:
+  `defaultVrmViewportFactory`'s `render(null)` detaches the previous root and
+  draws the empty scene once the renderer exists (a failed/cleared load never
+  leaves a stale frame; lazy creation stays for non-null roots only), and an
+  attached root is framed from its bounds (`Box3().setFromObject(root)`: full
+  height with a 10 % margin above and below, camera at the box centre's x/y on
+  the +Z side at `(height / 2 × 1.1) / tan(fov / 2)`, `lookAt` the centre;
+  an empty box keeps the current camera); `stage.loadAppearance` with an input
+  whose variant differs from the current adapter (a document's own
+  `look.variant`/`body.variant`, or a legacy manifest's `variant`) destroys the
+  current adapter, creates the new one through the registry with the same
+  create options, loads the input and mounts it on the current mount target
+  (`stage.adapter` is `StageAdapter | null`; a failed swap leaves no adapter
+  and nothing drawn, `update`/`tick`, `setSpeaking`, `setView`, `destroy` and a
+  later `loadAppearance` tolerate the missing adapter).
 - **0.3.2** — VRM mounts into a container and never reports ready with nothing
   to draw: `defaultVrmViewportFactory` accepts a container element
   (`ownerDocument.createElement('canvas')` appended to the target, backed at

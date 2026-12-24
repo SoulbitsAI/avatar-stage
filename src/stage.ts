@@ -19,6 +19,7 @@ import {
   resolveTransitionMs,
   type AppearanceManifest,
   type StageAdapter,
+  type StageAdapterFactory,
   type StageMountTarget,
   type TransitionReason,
 } from "./adapter.js";
@@ -164,8 +165,13 @@ export interface StageViewOptions {
 
 /** The stage handle returned by `createStage`. */
 export interface Stage {
+  /** The current adapter's variant; follows a cross-variant `loadAppearance`. */
   readonly variant: string;
-  readonly adapter: StageAdapter;
+  /**
+   * The current adapter, or `null` after a failed cross-variant swap (a later
+   * `loadAppearance` creates an adapter again).
+   */
+  readonly adapter: StageAdapter | null;
   /** Crossfade budget resolved at creation. */
   readonly transitionMs: number;
   /** Current state (immutable; reducer returns new objects). */
@@ -199,7 +205,11 @@ export interface Stage {
   /**
    * Swap appearance through the adapter (and remember the input). Accepts the
    * legacy stage manifest or an appearance-level document; a document whose
-   * look id differs from the mounted one re-seeds the look.
+   * look id differs from the mounted one re-seeds the look. When the input's
+   * variant differs from the current adapter's variant (a document's own
+   * `look.variant`/`body.variant`, or a legacy manifest's `variant`), the
+   * current adapter is destroyed and a new one is created through the registry,
+   * loaded and mounted on the current mount target.
    */
   loadAppearance(manifest: StageAppearanceInput): Promise<void>;
   /** Fetch a manifest or appearance document, then `loadAppearance`. */
@@ -269,7 +279,8 @@ function maybeJsonObject(value: unknown): Record<string, unknown> | null {
   return isRecord(value) ? value : null;
 }
 
-function validateManifest(raw: unknown, variant: string): AppearanceManifest {
+/** Require the legacy manifest shape (`id` and `variant` non-empty); no variant comparison. */
+function validateManifestShape(raw: unknown): AppearanceManifest {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
     throw new StageError("manifest_invalid", "manifest must be a JSON object");
   }
@@ -281,13 +292,23 @@ function validateManifest(raw: unknown, variant: string): AppearanceManifest {
   if (manifestVariant === "") {
     throw new StageError("manifest_invalid", "manifest.variant is required");
   }
+  return manifest as AppearanceManifest;
+}
+
+function validateManifest(raw: unknown, variant: string): AppearanceManifest {
+  const manifest = validateManifestShape(raw);
+  const manifestVariant = manifest.variant;
   if (manifestVariant.trim().toLowerCase() !== variant.trim().toLowerCase()) {
     throw new StageError(
       "manifest_variant_mismatch",
       `manifest variant "${manifestVariant}" does not match stage variant "${variant}"`,
     );
   }
-  return manifest as AppearanceManifest;
+  return manifest;
+}
+
+function sameVariant(a: string, b: string): boolean {
+  return a.trim().toLowerCase() === b.trim().toLowerCase();
 }
 
 /** Does the raw input look like an appearance document (valid or malformed)? */
@@ -385,11 +406,40 @@ function validateAppearanceInput(raw: unknown, requestedVariant: string): Valida
   };
 }
 
-async function fetchManifest(
-  url: string,
-  variant: string,
-  fetchImpl: StageFetchLike | undefined,
-): Promise<ValidatedAppearance> {
+/**
+ * Validate an input for `loadAppearance` after creation: the input names its
+ * own variant — an appearance document's `look.variant` (or `body.variant` in
+ * form B), or a legacy manifest's `variant` — and `options.variant` plays no
+ * part. Refuses an invalid document, a document the variant cannot render
+ * (`documentRenderRefusal`), and a malformed legacy manifest.
+ */
+function validateInputForStage(raw: unknown): ValidatedAppearance {
+  const document = parseAppearanceDocument(raw);
+  if (document) {
+    const variant = documentVariantOf(document);
+    if (variant === "") {
+      throw new StageError("manifest_invalid", "appearance document look has no variant");
+    }
+    const refusal = documentRenderRefusal(document, variant);
+    if (refusal !== null) {
+      throw new StageError("document_unsupported", refusal);
+    }
+    return validatedDocument(document, raw, variant);
+  }
+  if (looksLikeDocument(raw)) {
+    throw new StageError("manifest_invalid", "appearance document is invalid");
+  }
+  const manifest = validateManifestShape(raw);
+  return {
+    input: manifest,
+    variant: manifest.variant.trim(),
+    lookId: legacyLookId(manifest),
+    views: manifest.views,
+    anchors: manifest.anchors,
+  };
+}
+
+async function fetchJson(url: string, fetchImpl: StageFetchLike | undefined): Promise<unknown> {
   const fetchFn =
     fetchImpl ??
     ((globalThis as { fetch?: StageFetchLike }).fetch as StageFetchLike | undefined);
@@ -411,13 +461,27 @@ async function fetchManifest(
       `manifest request failed with status ${response?.status ?? "unknown"}`,
     );
   }
-  let body: unknown;
   try {
-    body = await response.json();
+    return await response.json();
   } catch (cause) {
     throw new StageError("manifest_invalid", "manifest body is not valid JSON", { cause });
   }
-  return validateAppearanceInput(body, variant);
+}
+
+async function fetchManifest(
+  url: string,
+  variant: string,
+  fetchImpl: StageFetchLike | undefined,
+): Promise<ValidatedAppearance> {
+  return validateAppearanceInput(await fetchJson(url, fetchImpl), variant);
+}
+
+/** Fetch an appearance input after creation: the input names its own variant. */
+async function fetchAppearance(
+  url: string,
+  fetchImpl: StageFetchLike | undefined,
+): Promise<ValidatedAppearance> {
+  return validateInputForStage(await fetchJson(url, fetchImpl));
 }
 
 /**
@@ -496,12 +560,27 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
   let trackedSpeaking = state.speaking.active;
   let trackedExpressionKey = state.expression.key;
 
-  const adapter = factory({
+  // The current adapter and its variant. A cross-variant `loadAppearance`
+  // replaces both (and after a failed swap there is no adapter until a later
+  // load creates one again).
+  let currentVariant = variant;
+  let adapter: StageAdapter | null = factory({
     target: options.canvas,
     transitionMs,
     now: clock,
     options: options.adapterOptions,
   });
+  // The current mount target: `createStage({ canvas })` or `stage.mount(target)`.
+  let mountTarget: StageMountTarget | undefined = options.canvas;
+
+  /** Create an adapter for `nextFactory` with the stage's create options. */
+  const createAdapter = (nextFactory: StageAdapterFactory): StageAdapter =>
+    nextFactory({
+      target: mountTarget,
+      transitionMs,
+      now: clock,
+      options: options.adapterOptions,
+    });
 
   const scheduler = options.scheduler ?? defaultFrameScheduler();
 
@@ -520,41 +599,18 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
     }
   };
 
-  const confirmInput = (next: unknown): ValidatedAppearance => {
-    const document = parseAppearanceDocument(next);
-    if (document) {
-      const refusal = documentRenderRefusal(document, variant);
-      if (refusal !== null) {
-        throw new StageError("document_unsupported", refusal);
-      }
-      return validatedDocument(document, next, variant);
-    }
-    if (looksLikeDocument(next)) {
-      throw new StageError("manifest_invalid", "appearance document is invalid");
-    }
-    const validated = validateManifest(next, variant);
-    return {
-      input: validated,
-      variant,
-      lookId: legacyLookId(validated),
-      views: validated.views,
-      anchors: validated.anchors,
-    };
-  };
-
-  const loadAppearance = async (next: StageAppearanceInput): Promise<void> => {
-    if (destroyed) throw new StageError("destroyed", "stage was destroyed");
-    const validated = confirmInput(next);
-    // The adapter receives the document itself (or the legacy manifest).
-    await adapter.loadAppearance(validated.input);
+  /**
+   * Remember a loaded appearance and re-resolve the view target against its
+   * presets: a named target follows the new preset table; explicit geometry is
+   * kept.
+   */
+  const applyLoaded = (validated: ValidatedAppearance): void => {
     // Re-seed comparison: a look whose `documentLookId` differs from the mounted
     // one is a new look (the adapter just loaded it); the mounted look id
     // follows the new input.
     manifest = validated.input;
     mountedLookId = validated.lookId;
     viewPresets = resolveViewPresets(validated.views, validated.anchors);
-    // Re-resolve the current target against the new manifest's presets: a
-    // named target follows the new preset table; explicit geometry is kept.
     const resolvedName = state.view.name;
     const nextName = resolvedName
       ? viewPresets[resolvedName]
@@ -580,16 +636,94 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
       });
       viewTransition = null;
       adapterViewTarget = cloneViewPreset(state.view.target);
-      adapter.setView(cloneViewPreset(state.view.target), { durationMs: 0 });
+      adapter?.setView(cloneViewPreset(state.view.target), { durationMs: 0 });
     }
   };
 
-  // Initial appearance (inline wins over URL).
+  /**
+   * Cross-variant (or no-adapter) load: destroy the current adapter, create the
+   * input's adapter through the registry with the stage's create options, load
+   * the input into it and mount it on the current mount target. A failed swap
+   * leaves no adapter and nothing drawn; a later `loadAppearance` can create an
+   * adapter again.
+   */
+  const swapAdapter = async (
+    nextFactory: StageAdapterFactory,
+    validated: ValidatedAppearance,
+  ): Promise<void> => {
+    const previous = adapter;
+    adapter = null;
+    if (previous) {
+      try {
+        previous.destroy();
+      } catch {
+        // teardown must never throw
+      }
+    }
+    currentVariant = validated.variant;
+    let nextAdapter: StageAdapter | null = null;
+    try {
+      nextAdapter = createAdapter(nextFactory);
+      // Same order as a fresh stage: load, then mount on the current target.
+      await nextAdapter.loadAppearance(validated.input);
+      if (mountTarget !== undefined) {
+        try {
+          await nextAdapter.mount(mountTarget, state);
+        } catch (cause) {
+          throw new StageError("mount_failed", "adapter failed to mount", { cause });
+        }
+      }
+    } catch (error) {
+      if (nextAdapter) {
+        try {
+          nextAdapter.destroy();
+        } catch {
+          // teardown must never throw
+        }
+      }
+      adapter = null;
+      manifest = null;
+      mountedLookId = null;
+      viewPresets = resolveViewPresets();
+      throw error;
+    }
+    adapter = nextAdapter;
+  };
+
+  const loadAppearance = async (next: StageAppearanceInput): Promise<void> => {
+    if (destroyed) throw new StageError("destroyed", "stage was destroyed");
+    const validated = validateInputForStage(next);
+    const nextVariant = validated.variant;
+
+    if (adapter && sameVariant(nextVariant, currentVariant)) {
+      // Same variant: swap the appearance through the current adapter
+      // (unchanged; the adapter receives the document itself or the legacy
+      // manifest).
+      await adapter.loadAppearance(validated.input);
+      applyLoaded(validated);
+      return;
+    }
+
+    // A different variant (or no adapter after a failed swap): look the
+    // factory up before destroying anything, so an unregistered variant leaves
+    // the stage as it was.
+    const nextFactory = getAdapterFactory(nextVariant);
+    if (!nextFactory) {
+      throw new StageError(
+        "adapter_not_registered",
+        `no adapter registered for variant "${nextVariant}"`,
+      );
+    }
+    await swapAdapter(nextFactory, validated);
+    applyLoaded(validated);
+  };
+
+  // Initial appearance (inline wins over URL): load, then mount (fresh stage).
   if (initial) {
     await loadAppearance(initial.input);
   }
 
-  if (options.canvas) {
+  if (options.canvas && adapter) {
     try {
       await adapter.mount(options.canvas, state);
     } catch (cause) {
@@ -707,7 +841,7 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
     if (!viewsEqual(state.view.target, adapterViewTarget)) {
       const durationMs = Math.max(0, viewDuration);
       try {
-        adapter.setView(cloneViewPreset(state.view.target), { durationMs });
+        adapter?.setView(cloneViewPreset(state.view.target), { durationMs });
       } catch {
         // an adapter error surfaces through update() below
       }
@@ -737,23 +871,25 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
         state.stance !== previous.stance;
       if (poseChanged) {
         const reason: TransitionReason = appearanceChanged ? "appearance" : "expression";
-        adapter.transition(state, { crossfadeMs: transitionMs, reason });
+        adapter?.transition(state, { crossfadeMs: transitionMs, reason });
       }
       options.onState?.(state, previous);
       rendered = state;
     }
 
-    try {
-      adapter.update(state, dt);
-      // Viseme-compositing-last: the mouth is written after the pose, every frame.
-      const speaking = state.speaking;
-      adapter.setSpeaking(
-        speaking.active ? speaking.viseme : null,
-        speaking.active ? speaking.amplitude : 0,
-      );
-    } catch (cause) {
-      if (options.onError) options.onError(cause);
-      stop();
+    if (adapter) {
+      try {
+        adapter.update(state, dt);
+        // Viseme-compositing-last: the mouth is written after the pose, every frame.
+        const speaking = state.speaking;
+        adapter.setSpeaking(
+          speaking.active ? speaking.viseme : null,
+          speaking.active ? speaking.amplitude : 0,
+        );
+      } catch (cause) {
+        if (options.onError) options.onError(cause);
+        stop();
+      }
     }
   };
 
@@ -789,8 +925,12 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
   };
 
   const stage: Stage = {
-    variant,
-    adapter,
+    get variant(): string {
+      return currentVariant;
+    },
+    get adapter(): StageAdapter | null {
+      return adapter;
+    },
     transitionMs,
     getState: () => state,
     snapshot: () => state,
@@ -807,6 +947,14 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
     isRunning: () => running,
     mount: async (target) => {
       if (destroyed) throw new StageError("destroyed", "stage was destroyed");
+      // Remember the current mount target (a cross-variant load mounts there).
+      mountTarget = target;
+      if (!adapter) {
+        throw new StageError(
+          "adapter_not_registered",
+          "no adapter is loaded; load an appearance first",
+        );
+      }
       try {
         await adapter.mount(target, state);
       } catch (cause) {
@@ -825,7 +973,7 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
     },
     loadAppearance,
     loadAppearanceUrl: async (url) => {
-      const fetched = await fetchManifest(url, variant, options.fetchImpl);
+      const fetched = await fetchAppearance(url, options.fetchImpl);
       await loadAppearance(fetched.input);
       return fetched.input;
     },
@@ -860,7 +1008,13 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
       if (destroyed) return;
       destroyed = true;
       stop();
-      adapter.destroy();
+      const current = adapter;
+      adapter = null;
+      try {
+        current?.destroy();
+      } catch {
+        // teardown must never throw
+      }
       queue = [];
       viewTransition = null;
     },

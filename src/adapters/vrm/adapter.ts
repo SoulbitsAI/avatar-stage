@@ -333,9 +333,11 @@ export class VrmAdapter implements StageAdapter {
       }
     } catch (error) {
       if (token === this.loadToken && !this.destroyed) {
-        // Never leave a bare body or a stale outfit on screen after a failed load.
+        // Never leave a bare body or a stale outfit on screen after a failed load:
+        // drop the session and draw the cleared scene so no stale frame stays.
         this.clearSession();
         this.status = "failed";
+        this.render(0);
       }
       if (error instanceof VrmAdapterError) throw error;
       throw new VrmAdapterError("model_load_failed", errorMessage(error), { cause: error });
