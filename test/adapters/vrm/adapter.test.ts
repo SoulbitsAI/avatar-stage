@@ -9,9 +9,12 @@ import {
 } from "../../../src/adapters/vrm/adapter.js";
 import {
   ARMATURE,
+  FakeExpressionManager,
+  FakeHumanoid,
   FakeModelLoader,
   FakeNode,
   FakeSkeleton,
+  VRM1_STANDARD_EXPRESSIONS,
   bodyDocument,
   bodyLook,
   fakeViewportFactory,
@@ -23,6 +26,13 @@ import {
 
 const TARGET = {} as StageMountTarget;
 const STATE = createInitialState({ entityId: "entity-1" });
+
+function withExpression(key: string) {
+  return {
+    ...STATE,
+    expression: { ...STATE.expression, key },
+  };
+}
 
 function asManifest(value: unknown): AppearanceManifest {
   return value as AppearanceManifest;
@@ -535,3 +545,241 @@ describe("VrmAdapter — lifecycle", () => {
     ).rejects.toMatchObject({ code: "model_load_failed" });
   });
 });
+
+describe("VrmAdapter — motion rig (phase 7-1)", () => {
+  it("poses the rest/idle rig, applies expressions on transition and visemes on setSpeaking", async () => {
+    const { adapter, loader } = makeAdapter();
+    const root = new FakeNode("LookRoot");
+    const humanoid = new FakeHumanoid(["leftUpperArm", "rightUpperArm", "hips", "head"]);
+    const manager = new FakeExpressionManager([
+      ...VRM1_STANDARD_EXPRESSIONS,
+      "joy",
+      "custom",
+    ]);
+    const update = vi.fn();
+    loader.add("/api/avatar/assets/look-r-model", {
+      root,
+      vrm: { scene: root, update, humanoid, expressionManager: manager },
+    });
+    const look = resolvedLook({
+      id: "look-r",
+      manifest: {
+        expression_map: { happy: "joy" },
+        viseme_map: { E: "custom" },
+      },
+      assets: [modelAsset("m", "/api/avatar/assets/look-r-model")],
+    });
+    await adapter.loadAppearance(asManifest(lookDocument({ look })));
+    await adapter.mount(TARGET, STATE);
+
+    expect(adapter.getDiagnostics().motion).toEqual({
+      restPose: true,
+      expression: "neutral",
+      blink: true,
+    });
+
+    const happy = withExpression("happy");
+    adapter.transition(happy, { crossfadeMs: 0, reason: "expression" });
+    adapter.update(happy, 16);
+    expect(update).toHaveBeenCalledWith(0.016);
+    expect(manager.value("joy")).toBe(1);
+    expect(manager.value("happy")).toBe(0);
+    expect(adapter.getDiagnostics().motion.expression).toBe("joy");
+    // The rest pose was written to the normalized shoulder bone.
+    const shoulder = humanoid.bone("leftUpperArm");
+    expect(shoulder?.quaternion.z).toBeLessThan(-0.4);
+
+    // Mouth channel: manifest viseme_map wins and no emotion preset is written.
+    adapter.update(happy, 400);
+    manager.clearWrites();
+    adapter.setSpeaking("E", 1);
+    expect(manager.value("custom")).toBeGreaterThan(0.9);
+    for (const name of ["happy", "angry", "sad", "relaxed", "surprised", "joy"]) {
+      expect(manager.writesFor(name)).toEqual([]);
+    }
+  });
+
+  it("drops the rig on session replacement and destroy", async () => {
+    const { adapter, loader } = makeAdapter();
+    const root1 = new FakeNode("Look1");
+    const humanoid1 = new FakeHumanoid(["leftUpperArm"]);
+    const manager1 = new FakeExpressionManager(VRM1_STANDARD_EXPRESSIONS);
+    loader.add("/api/avatar/assets/look-1-model", {
+      root: root1,
+      vrm: { scene: root1, humanoid: humanoid1, expressionManager: manager1 },
+    });
+    const look1 = resolvedLook({
+      id: "look-1",
+      manifest: {},
+      assets: [modelAsset("m1", "/api/avatar/assets/look-1-model")],
+    });
+    await adapter.loadAppearance(asManifest(lookDocument({ look: look1 })));
+    await adapter.mount(TARGET, STATE);
+    adapter.transition(withExpression("happy"), { crossfadeMs: 0, reason: "expression" });
+    adapter.update(withExpression("happy"), 16);
+    expect(manager1.value("happy")).toBe(1);
+    manager1.clearWrites();
+
+    const root2 = new FakeNode("Look2");
+    const humanoid2 = new FakeHumanoid(["leftUpperArm"]);
+    const manager2 = new FakeExpressionManager(VRM1_STANDARD_EXPRESSIONS);
+    loader.add("/api/avatar/assets/look-2-model", {
+      root: root2,
+      vrm: { scene: root2, humanoid: humanoid2, expressionManager: manager2 },
+    });
+    const look2 = resolvedLook({
+      id: "look-2",
+      manifest: {},
+      assets: [modelAsset("m2", "/api/avatar/assets/look-2-model")],
+    });
+    await adapter.loadAppearance(asManifest(lookDocument({ look: look2 })));
+    adapter.transition(withExpression("sad"), { crossfadeMs: 0, reason: "expression" });
+    adapter.update(withExpression("sad"), 16);
+    expect(manager2.value("sad")).toBe(1);
+    expect(manager1.writesFor("sad")).toEqual([]);
+
+    manager2.clearWrites();
+    adapter.destroy();
+    adapter.update(withExpression("happy"), 16);
+    adapter.setSpeaking("aa", 1);
+    expect(manager2.writes).toEqual([]);
+    expect(adapter.getDiagnostics().motion).toEqual({
+      restPose: false,
+      expression: "neutral",
+      blink: false,
+    });
+  });
+
+  it("models without a humanoid or expression manager report no motion and are unaffected", async () => {
+    const { adapter, loader } = makeAdapter();
+    const root = new FakeNode("LookRoot");
+    const update = vi.fn();
+    loader.add("/api/avatar/assets/look-r-model", { root, vrm: { scene: root, update } });
+    const look = resolvedLook({
+      id: "look-r",
+      manifest: {},
+      assets: [modelAsset("m", "/api/avatar/assets/look-r-model")],
+    });
+    await adapter.loadAppearance(asManifest(lookDocument({ look })));
+    await adapter.mount(TARGET, STATE);
+    expect(adapter.getDiagnostics().motion).toEqual({
+      restPose: false,
+      expression: "neutral",
+      blink: false,
+    });
+    expect(() => {
+      adapter.transition(withExpression("happy"), { crossfadeMs: 0, reason: "expression" });
+      adapter.update(STATE, 16);
+      adapter.setSpeaking("aa", 1);
+    }).not.toThrow();
+    expect(update).toHaveBeenCalledWith(0.016);
+  });
+});
+
+describe("VrmAdapter — expression reconciliation on update", () => {
+  function motionModel() {
+    const root = new FakeNode("LookRoot");
+    const manager = new FakeExpressionManager([...VRM1_STANDARD_EXPRESSIONS, "joy", "custom"]);
+    return {
+      root,
+      manager,
+      vrm: { scene: root, humanoid: new FakeHumanoid(["leftUpperArm"]), expressionManager: manager },
+    };
+  }
+
+  it("a state expression key reaches a fresh rig without a transition() call", async () => {
+    const { adapter, loader } = makeAdapter();
+    const model = motionModel();
+    loader.add("/api/avatar/assets/look-r-model", { root: model.root, vrm: model.vrm });
+    const look = resolvedLook({
+      id: "look-r",
+      manifest: {
+        expression_map: { happy: "joy" },
+        viseme_map: { E: "custom" },
+      },
+      assets: [modelAsset("m", "/api/avatar/assets/look-r-model")],
+    });
+    await adapter.loadAppearance(asManifest(lookDocument({ look })));
+    await adapter.mount(TARGET, STATE);
+
+    const happy = withExpression("happy");
+    for (let i = 0; i < 3; i += 1) adapter.update(happy, 16);
+    expect(model.manager.writesFor("joy").length).toBeGreaterThan(0);
+    expect(model.manager.value("joy")).toBeGreaterThan(0);
+    expect(adapter.getDiagnostics().motion.expression).toBe("joy");
+
+    for (let i = 0; i < 60; i += 1) adapter.update(happy, 50);
+    expect(model.manager.value("joy")).toBe(1);
+    // update still never writes a viseme preset.
+    for (const name of ["aa", "ih", "ou", "ee", "oh", "custom"]) {
+      expect(model.manager.writesFor(name)).toEqual([]);
+    }
+  });
+
+  it("after loadAppearance with another look the new rig keeps the state's expression", async () => {
+    const { adapter, loader } = makeAdapter();
+    const model1 = motionModel();
+    loader.add("/api/avatar/assets/look-1-model", { root: model1.root, vrm: model1.vrm });
+    const look1 = resolvedLook({
+      id: "look-1",
+      manifest: { expression_map: { happy: "joy" } },
+      assets: [modelAsset("m1", "/api/avatar/assets/look-1-model")],
+    });
+    await adapter.loadAppearance(asManifest(lookDocument({ look: look1 })));
+    await adapter.mount(TARGET, STATE);
+    const happy = withExpression("happy");
+    for (let i = 0; i < 60; i += 1) adapter.update(happy, 50);
+    expect(model1.manager.value("joy")).toBe(1);
+    model1.manager.clearWrites();
+
+    const model2 = motionModel();
+    loader.add("/api/avatar/assets/look-2-model", { root: model2.root, vrm: model2.vrm });
+    const look2 = resolvedLook({
+      id: "look-2",
+      manifest: {},
+      assets: [modelAsset("m2", "/api/avatar/assets/look-2-model")],
+    });
+    await adapter.loadAppearance(asManifest(lookDocument({ look: look2 })));
+    // The new session's rig starts neutral; no transition() call follows.
+    expect(adapter.getDiagnostics().motion.expression).toBe("neutral");
+
+    for (let i = 0; i < 60; i += 1) adapter.update(happy, 50);
+    expect(model2.manager.value("happy")).toBe(1);
+    expect(adapter.getDiagnostics().motion.expression).toBe("happy");
+    expect(model1.manager.writes).toEqual([]);
+  });
+
+  it("transition() with a different key still wins and its budget is used", async () => {
+    const { adapter, loader } = makeAdapter();
+    const model = motionModel();
+    loader.add("/api/avatar/assets/look-r-model", { root: model.root, vrm: model.vrm });
+    const look = resolvedLook({
+      id: "look-r",
+      manifest: { expression_map: { happy: "joy" } },
+      assets: [modelAsset("m", "/api/avatar/assets/look-r-model")],
+    });
+    await adapter.loadAppearance(asManifest(lookDocument({ look })));
+    await adapter.mount(TARGET, STATE);
+
+    const happy = withExpression("happy");
+    const sad = withExpression("sad");
+    adapter.update(happy, 16);
+    // A different key with a 0 ms budget snaps.
+    adapter.transition(sad, { crossfadeMs: 0, reason: "expression" });
+    adapter.update(sad, 16);
+    expect(model.manager.value("sad")).toBe(1);
+    expect(model.manager.value("joy")).toBe(0);
+    expect(adapter.getDiagnostics().motion.expression).toBe("sad");
+
+    // Back to happy with a 1000 ms budget: one 16 ms frame moves only a little,
+    // proving the transition's budget is used (not the stored 300 ms).
+    model.manager.clearWrites();
+    adapter.transition(happy, { crossfadeMs: 1000, reason: "expression" });
+    adapter.update(happy, 16);
+    const joy = model.manager.value("joy");
+    expect(joy).toBeGreaterThan(0);
+    expect(joy).toBeLessThan(0.1);
+    expect(model.manager.value("sad")).toBeGreaterThan(0.9);
+  });
+});
+

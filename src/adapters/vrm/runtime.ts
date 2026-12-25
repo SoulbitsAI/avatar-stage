@@ -50,9 +50,28 @@ export interface VrmSkeletonLike {
   bones: VrmBoneLike[];
 }
 
-/** Minimal three-vrm `VRM` surface (the parts this phase touches). */
+/** Minimal bone node surface (three-vrm's normalized humanoid bone node). */
+export interface VrmBoneNodeLike {
+  name?: string;
+  quaternion?: { set?(x: number, y: number, z: number, w: number): void };
+}
+
+/** Minimal three-vrm humanoid surface (normalized bones). */
+export interface VrmHumanoidLike {
+  getNormalizedBoneNode?(name: string): VrmBoneNodeLike | null | undefined;
+}
+
+/** Minimal three-vrm expression manager surface. */
+export interface VrmExpressionManagerLike {
+  getExpression?(name: string): unknown;
+  setValue?(name: string, weight: number): void;
+}
+
+/** Minimal three-vrm `VRM` surface (the parts this adapter touches). */
 export interface VrmLike {
   scene?: VrmNodeLike;
+  humanoid?: VrmHumanoidLike | null;
+  expressionManager?: VrmExpressionManagerLike | null;
   update?(deltaSeconds: number): void;
   dispose?(): void;
 }

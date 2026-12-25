@@ -81,6 +81,11 @@ import {
   type VrmModelSource,
 } from "./manifest.js";
 import {
+  VrmMotionRig,
+  type VrmMotionDiagnostics,
+  type VrmMotionOptions,
+} from "./motion.js";
+import {
   defaultVrmModelLoader,
   defaultVrmViewportFactory,
   loadVrmModel,
@@ -129,6 +134,11 @@ export interface VrmAdapterOptions {
   createViewport?: VrmViewportFactory;
   /** Debug/warning sink. Defaults to `console.warn` when available, else silence. */
   log?: VrmLog;
+  /**
+   * Motion rig options: idle layer on/off (default on) and the random source
+   * used for blink scheduling (default `Math.random`).
+   */
+  motion?: VrmMotionOptions;
 }
 
 /** Adapter lifecycle status reported by `getDiagnostics()`. */
@@ -155,6 +165,8 @@ export interface VrmAdapterDiagnostics {
   modelLoads: number;
   /** Structured manifest issues of the last load. */
   issues: VrmManifestIssue[];
+  /** Motion rig diagnostics (rest pose, active expression, blink). */
+  motion: VrmMotionDiagnostics;
 }
 
 interface VrmTarget {
@@ -188,6 +200,8 @@ interface VrmSession {
   hiddenNodes: string[];
   /** Authored visibility of the primary root's nodes (restored before a new state). */
   authoredVisibility: Map<VrmNodeLike, boolean>;
+  /** The motion rig (null for a model with no humanoid and no expression manager). */
+  rig: VrmMotionRig | null;
 }
 
 function defaultLog(): VrmLog {
@@ -211,7 +225,67 @@ function readVrmOptions(raw: Record<string, unknown> | undefined): VrmAdapterOpt
   }
   const log = raw.log;
   if (typeof log === "function") options.log = log as VrmLog;
+  const motionRaw = raw.motion;
+  if (motionRaw && typeof motionRaw === "object" && !Array.isArray(motionRaw)) {
+    const source = motionRaw as Record<string, unknown>;
+    const motion: VrmMotionOptions = {};
+    if (typeof source.idle === "boolean") motion.idle = source.idle;
+    if (typeof source.random === "function") motion.random = source.random as () => number;
+    if (motion.idle !== undefined || motion.random !== undefined) options.motion = motion;
+  }
   return options;
+}
+
+function maybeRecord(value: unknown): Record<string, unknown> | null {
+  if (typeof value === "string") {
+    const text = value.trim();
+    if (text === "" || text[0] !== "{") return null;
+    try {
+      const parsed = JSON.parse(text) as unknown;
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  return value as Record<string, unknown>;
+}
+
+function asStringMap(value: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!value || typeof value !== "object" || Array.isArray(value)) return out;
+  for (const [rawKey, rawValue] of Object.entries(value as Record<string, unknown>)) {
+    const key = rawKey.trim();
+    if (key === "" || typeof rawValue !== "string") continue;
+    const mapped = rawValue.trim();
+    if (mapped === "") continue;
+    out[key] = mapped;
+  }
+  return out;
+}
+
+/**
+ * Read `expression_map` / `viseme_map` from the loaded look (or body): the
+ * resolved look's top-level fields and the authored `manifest` object (object
+ * or JSON string) are both accepted, top-level winning.
+ */
+function readChannelMaps(source: unknown): {
+  expressionMap: Record<string, string>;
+  visemeMap: Record<string, string>;
+} {
+  const expressionMap: Record<string, string> = {};
+  const visemeMap: Record<string, string> = {};
+  const root = maybeRecord(source);
+  if (!root) return { expressionMap, visemeMap };
+  const authored = maybeRecord(root.manifest);
+  for (const layer of [authored, root]) {
+    if (!layer) continue;
+    Object.assign(expressionMap, asStringMap(layer.expression_map ?? layer.expressionMap));
+    Object.assign(visemeMap, asStringMap(layer.viseme_map ?? layer.visemeMap));
+  }
+  return { expressionMap, visemeMap };
 }
 
 function snapshotVisibility(root: VrmNodeLike): Map<VrmNodeLike, boolean> {
@@ -246,6 +320,11 @@ export class VrmAdapter implements StageAdapter {
   private readonly log: VrmLog;
   private readonly loadModel: VrmModelLoader;
   private readonly viewportFactory: VrmViewportFactory;
+  private readonly motion: VrmMotionOptions;
+  /** The stage's transition budget (ms): the crossfade used when no transition was requested. */
+  private readonly transitionMs: number;
+  /** The last crossfade budget passed to `transition()` (initially the stage budget). */
+  private lastCrossfadeMs: number;
 
   private session: VrmSession | null = null;
   private viewport: VrmViewport | null = null;
@@ -267,7 +346,11 @@ export class VrmAdapter implements StageAdapter {
         ? (url, format) => loadVrmModel(url, format, { fetchBytes })
         : defaultVrmModelLoader);
     this.viewportFactory = options.createViewport ?? defaultVrmViewportFactory;
-    void createOptions;
+    this.motion = options.motion ?? {};
+    const budget = createOptions.transitionMs;
+    this.transitionMs =
+      typeof budget === "number" && Number.isFinite(budget) && budget >= 0 ? budget : 0;
+    this.lastCrossfadeMs = this.transitionMs;
   }
 
   // -------------------------------------------------------------------------
@@ -301,10 +384,30 @@ export class VrmAdapter implements StageAdapter {
     this.render(0);
   }
 
-  update(_state: AvatarStageState, dtMs: number): void {
+  update(state: AvatarStageState, dtMs: number): void {
     if (this.destroyed) return;
     const dtSeconds = Math.max(0, dtMs) / 1000;
-    const vrm = this.session?.primary.vrm ?? null;
+    const session = this.session;
+    const vrm = session?.primary.vrm ?? null;
+    const rig = session?.rig ?? null;
+    if (rig) {
+      // The stage only calls `transition()` when the state's pose changes. A
+      // fresh rig (a new session) starts neutral, so bring it to the state's
+      // expression key first; an empty key leaves the rig as it is.
+      const key = state.expression.key;
+      if (typeof key === "string" && key !== "" && key !== rig.getExpressionKey()) {
+        try {
+          rig.setExpression(key, this.lastCrossfadeMs);
+        } catch (cause) {
+          this.warn(`vrm: expression update failed: ${errorMessage(cause)}`);
+        }
+      }
+      try {
+        rig.update(dtMs);
+      } catch (cause) {
+        this.warn(`vrm: motion update failed: ${errorMessage(cause)}`);
+      }
+    }
     if (vrm && typeof vrm.update === "function") {
       try {
         vrm.update(dtSeconds);
@@ -315,9 +418,12 @@ export class VrmAdapter implements StageAdapter {
     this.render(dtSeconds);
   }
 
-  /** Expressions and visemes are phase 7-1: the mouth channel is a no-op here. */
-  setSpeaking(_viseme: Viseme | null, _amplitude: number): void {
-    // Intentionally empty (phase 4-1 only loads and shows the two forms).
+  /** Mouth (viseme) channel: applied by the rig; never writes an emotion preset. */
+  setSpeaking(viseme: Viseme | null, amplitude: number): void {
+    if (this.destroyed) return;
+    const rig = this.session?.rig ?? null;
+    if (!rig) return;
+    rig.setSpeaking(viseme, amplitude);
   }
 
   async loadAppearance(manifest: AppearanceManifest | AppearanceDocument): Promise<void> {
@@ -344,9 +450,13 @@ export class VrmAdapter implements StageAdapter {
     }
   }
 
-  /** Stances and expression poses are phase 7-1; the state is kept for `update`. */
-  transition(_state: AvatarStageState, _options: TransitionOptions): void {
-    // Stances and expression poses are phase 7-1.
+  /** Pose channel: blend the rig toward the state's expression key. */
+  transition(state: AvatarStageState, options: TransitionOptions): void {
+    if (this.destroyed) return;
+    this.lastCrossfadeMs = options.crossfadeMs;
+    const rig = this.session?.rig ?? null;
+    if (!rig) return;
+    rig.setExpression(state.expression.key, options.crossfadeMs);
   }
 
   /**
@@ -424,6 +534,11 @@ export class VrmAdapter implements StageAdapter {
       warnings: [...this.warnings],
       modelLoads: this.modelLoads,
       issues: [...this.issues],
+      motion: this.session?.rig?.getDiagnostics() ?? {
+        restPose: false,
+        expression: "neutral",
+        blink: false,
+      },
     };
   }
 
@@ -501,6 +616,7 @@ export class VrmAdapter implements StageAdapter {
       state: target.state,
       hiddenNodes: hidden,
       authoredVisibility,
+      rig: null,
     });
     this.status = "ready";
     this.render(0);
@@ -592,6 +708,7 @@ export class VrmAdapter implements StageAdapter {
       state: null,
       hiddenNodes: [],
       authoredVisibility: snapshotVisibility(bodyModel.root),
+      rig: null,
     };
     this.applyGarmentHides(session);
     this.replaceSession(session);
@@ -676,6 +793,7 @@ export class VrmAdapter implements StageAdapter {
 
   private replaceSession(next: VrmSession): void {
     this.clearSession();
+    next.rig = this.createRig(next.primary, next.manifest);
     this.session = next;
   }
 
@@ -683,8 +801,27 @@ export class VrmAdapter implements StageAdapter {
     const session = this.session;
     if (!session) return;
     this.session = null;
+    session.rig = null;
     for (const garment of session.garments) safeDispose(garment.model);
     safeDispose(session.primary);
+  }
+
+  /**
+   * Create the motion rig when the primary model has a humanoid or an
+   * expression manager; the loaded look's (or body's) channel maps feed it.
+   * A plain glTF / garment has neither and gets no rig.
+   */
+  private createRig(model: LoadedVrmModel, manifest: VrmManifest | null): VrmMotionRig | null {
+    const vrm = model.vrm ?? null;
+    if (!vrm) return null;
+    if (vrm.humanoid == null && vrm.expressionManager == null) return null;
+    const maps = readChannelMaps(manifest?.raw);
+    return new VrmMotionRig(vrm, {
+      idle: this.motion.idle,
+      random: this.motion.random,
+      expressionMap: maps.expressionMap,
+      visemeMap: maps.visemeMap,
+    });
   }
 
   private render(dtSeconds: number): void {

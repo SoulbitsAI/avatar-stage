@@ -456,6 +456,44 @@ wiring is pending.
 
 ## Version history
 
+- **0.4.0** — VRM motion rig (phase 7-1, first slice): `VrmMotionRig`
+  (`adapters/vrm/motion.ts`, exported from the VRM entry) with `VRM_REST_POSE`
+  (relaxed standing rest pose on the normalized bones: upper arms ±66° about Z,
+  lower arms ±14° about Y, shoulders ±3° about Z, finger proximal bones ±14° and
+  intermediate bones ±18° about Z; missing bones skipped) and additive
+  deterministic `VRM_IDLE_MOTION` (breathing `upperChest`→`chest`→`spine` ±0.9°
+  X @ 0.26 Hz and shoulders ±0.6° Z in phase, hips ±0.7° Z @ 0.07 Hz / ±1.0° Y @
+  0.11 Hz, `spine` ∓0.4° Z @ 0.07 Hz, `head` ±1.6° Y @ 0.05 Hz / ±0.9° X @
+  0.09 Hz, upper arms ±0.9° Z @ 0.09 Hz and lower arms ±1.0° Y @ 0.13 Hz;
+  `motion.idle: false` writes the rest pose only); blink (`setValue('blink', w)`,
+  next blink after a random 2–6 s via `options.motion.random`, 70 ms close /
+  40 ms hold / 110 ms open, skipped without a `blink` expression); expression
+  channel (`setExpression(key, crossfadeMs)`: the manifest `expression_map`
+  target when it exists, else the default `VRM_EMOTION_ALIASES` table from the
+  engine's core names to the presets (`joy`→`happy`, `sadness`→`sad`,
+  `trust`→`relaxed`, `anger`→`angry`, `surprise`→`surprised`, `disgust`→`angry`
+  and `fear`→`surprised` as approximations; `anticipation` and `neutral` → no
+  preset; an alias resolves only when the model has its target), else the
+  plain preset name, one-pole crossfade settling within `crossfadeMs` (`<= 0`
+  snaps), `neutral`/unknown keys → all emotion weights 0); viseme channel
+  (`setSpeaking(viseme, amplitude)`: manifest `viseme_map` target else
+  `toVrm1Preset`, except `sil` with no manifest mapping is silence — every
+  viseme weight goes to 0 whatever the amplitude, a manifest `viseme_map`
+  entry for `sil` still wins; ~40 ms attack / ~120 ms release via
+  `envelopeStep`, `null` closes every viseme); mouth-wins scaling
+  `1 - 0.5 × mouthWeight` on the applied emotion weights; `VrmAdapter` creates
+  the rig per session fed by the look/body `expression_map`/`viseme_map`
+  (dropped when the session is cleared or destroyed; models without a humanoid
+  or expression manager are unaffected), `update` writes the pose + expression
+  and blink weights then `vrm.update(dt)` (never a viseme preset),
+  `setSpeaking` writes only the mouth channel, `transition` sets the expression,
+  `update` also reconciles the rig to a non-empty `state.expression.key` that
+  differs from the rig's key using the remembered transition budget (the stage's
+  `transitionMs` until a `transition()` supplies its own), so a fresh rig after
+  `loadAppearance` keeps the state's expression instead of staying neutral,
+  `VrmAdapterOptions.motion: { idle?, random? }` and `getDiagnostics().motion:
+  { restPose, expression, blink }`; the core stays renderer-free (`dist/index.*`
+  has no `three` import).
 - **0.3.3** — VRM clearing, framing and cross-variant appearance swaps:
   `defaultVrmViewportFactory`'s `render(null)` detaches the previous root and
   draws the empty scene once the renderer exists (a failed/cleared load never

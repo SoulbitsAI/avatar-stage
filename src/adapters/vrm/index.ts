@@ -39,6 +39,18 @@ export {
   type VisibilityResult,
 } from "./garment.js";
 export {
+  VRM_EMOTION_ALIASES,
+  VRM_EMOTION_PRESETS,
+  VRM_IDLE_MOTION,
+  VRM_REST_POSE,
+  VrmMotionRig,
+  type VrmIdleMotionEntry,
+  type VrmMotionDiagnostics,
+  type VrmMotionOptions,
+  type VrmRestPoseEntry,
+  type VrmRotationAxis,
+} from "./motion.js";
+export {
   VRM_VARIANT,
   fitsBodyArmature,
   parseArmatureSignature,
@@ -62,7 +74,10 @@ export {
   loadVrmModel,
   type LoadedVrmModel,
   type VrmBoneLike,
+  type VrmBoneNodeLike,
   type VrmBytesFetch,
+  type VrmExpressionManagerLike,
+  type VrmHumanoidLike,
   type VrmLike,
   type VrmLog,
   type VrmModelFormat,

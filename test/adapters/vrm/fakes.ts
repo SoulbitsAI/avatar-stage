@@ -11,6 +11,9 @@
 import type {
   LoadedVrmModel,
   VrmBoneLike,
+  VrmBoneNodeLike,
+  VrmExpressionManagerLike,
+  VrmHumanoidLike,
   VrmLike,
   VrmModelFormat,
   VrmModelLoader,
@@ -150,6 +153,125 @@ export class FakeModelLoader {
       },
     };
     return model;
+  };
+}
+
+/** A recording normalized-bone node (three-vrm's normalized humanoid bone). */
+export class FakeBoneNode implements VrmBoneNodeLike {
+  name: string;
+  quaternion = {
+    x: 0,
+    y: 0,
+    z: 0,
+    w: 1,
+    set: (x: number, y: number, z: number, w: number): void => {
+      this.quaternion.x = x;
+      this.quaternion.y = y;
+      this.quaternion.z = z;
+      this.quaternion.w = w;
+    },
+  };
+
+  constructor(name: string) {
+    this.name = name;
+  }
+}
+
+/** A fake humanoid returning a bone node only for bone names it was given. */
+export class FakeHumanoid implements VrmHumanoidLike {
+  private readonly nodes = new Map<string, FakeBoneNode>();
+
+  constructor(boneNames: string[]) {
+    for (const name of boneNames) this.nodes.set(name, new FakeBoneNode(name));
+  }
+
+  getNormalizedBoneNode(name: string): VrmBoneNodeLike | null {
+    return this.nodes.get(name) ?? null;
+  }
+
+  bone(name: string): FakeBoneNode | null {
+    return this.nodes.get(name) ?? null;
+  }
+}
+
+/** One recorded expression weight write. */
+export interface ExpressionWrite {
+  name: string;
+  weight: number;
+}
+
+/**
+ * A fake expression manager with a fixed expression set and a write log.
+ * `getExpression` returns `null` for names not in the set.
+ */
+export class FakeExpressionManager implements VrmExpressionManagerLike {
+  readonly expressions = new Set<string>();
+  readonly writes: ExpressionWrite[] = [];
+  readonly values = new Map<string, number>();
+
+  constructor(expressionNames: string[] = []) {
+    for (const name of expressionNames) this.expressions.add(name);
+  }
+
+  getExpression(name: string): unknown {
+    return this.expressions.has(name) ? { name } : null;
+  }
+
+  setValue(name: string, weight: number): void {
+    this.writes.push({ name, weight });
+    this.values.set(name, weight);
+  }
+
+  /** Current applied weight of an expression (0 when never written). */
+  value(name: string): number {
+    return this.values.get(name) ?? 0;
+  }
+
+  /** Writes with the given expression name. */
+  writesFor(name: string): number[] {
+    return this.writes.filter((write) => write.name === name).map((write) => write.weight);
+  }
+
+  /** Distinct expression names written since creation (or cleared). */
+  writtenNames(): string[] {
+    return [...new Set(this.writes.map((write) => write.name))];
+  }
+
+  clearWrites(): void {
+    this.writes.length = 0;
+  }
+}
+
+/** The 18 standard VRM 1.0 expression presets (Draconia's set). */
+export const VRM1_STANDARD_EXPRESSIONS = [
+  "neutral",
+  "happy",
+  "angry",
+  "sad",
+  "relaxed",
+  "surprised",
+  "blink",
+  "blinkLeft",
+  "blinkRight",
+  "aa",
+  "ih",
+  "ou",
+  "ee",
+  "oh",
+  "lookUp",
+  "lookDown",
+  "lookLeft",
+  "lookRight",
+];
+
+/** A fake `VRM` with only the surfaces the motion rig touches. */
+export function fakeMotionVrm(options: {
+  humanoid?: FakeHumanoid | null;
+  expressionManager?: FakeExpressionManager | null;
+}): VrmLike {
+  return {
+    humanoid: options.humanoid ?? null,
+    expressionManager: options.expressionManager ?? null,
   };
 }
 
