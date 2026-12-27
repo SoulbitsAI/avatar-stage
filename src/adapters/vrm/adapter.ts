@@ -59,6 +59,12 @@ import {
   type TransitionOptions,
 } from "../../adapter.js";
 import type { AppearanceDocument } from "../../document.js";
+import {
+  parseSetBlinkPayload,
+  parseSetGarmentsPayload,
+  type SetBlinkPayload,
+  type SetGarmentsPayload,
+} from "../../events.js";
 import type { AvatarStageState } from "../../reducer.js";
 import type { Viseme } from "../../viseme.js";
 import type { ViewApplyOptions, ViewApplyResult, ViewTarget } from "../../view.js";
@@ -69,6 +75,7 @@ import {
   compareArmatures,
   detachGarment,
   findSkeleton,
+  setGarmentVisible,
   walkNodes,
 } from "./garment.js";
 import {
@@ -155,8 +162,12 @@ export interface VrmAdapterDiagnostics {
   libraryItemId: string | null;
   /** Form S state applied (null for form R/B or a null state). */
   state: string | null;
-  /** Garment library item ids currently attached (form B), in order. */
+  /** Garment library item ids attached (form B), on and off, in order. */
   garmentIds: string[];
+  /** Garment library item ids currently on (visible) in form B, in order. */
+  garmentsOn: string[];
+  /** Garment library item ids currently off (attached but hidden) in form B, in order. */
+  garmentsOff: string[];
   /** Node names hidden by the current form S state or garment `hides`. */
   hiddenNodes: string[];
   /** Warnings logged since construction (armature mismatch, unknown state, missing node). */
@@ -171,11 +182,14 @@ export interface VrmAdapterDiagnostics {
 
 interface VrmTarget {
   form: "r" | "s" | "b";
+  /** Appearance binding id of the document (null for a legacy look). */
+  appearanceId: string | null;
   stance: string;
   state: string | null;
   look: VrmManifest | null;
   body: VrmManifest | null;
   garments: VrmManifest[];
+  garmentsOff: VrmManifest[];
   issues: VrmManifestIssue[];
 }
 
@@ -185,10 +199,14 @@ interface VrmGarmentSession {
   libraryItemId: string | null;
   model: LoadedVrmModel;
   manifest: VrmManifest;
+  /** On garments are visible (subject to `hides`); off garments stay attached and hidden. */
+  on: boolean;
 }
 
 interface VrmSession {
   form: "r" | "s" | "b";
+  /** Appearance binding id of the mounted document (null for a legacy look). */
+  appearanceId: string | null;
   /** Root of the displayed model (the look/body root; garments are children in form B). */
   root: VrmNodeLike;
   primary: LoadedVrmModel;
@@ -325,6 +343,8 @@ export class VrmAdapter implements StageAdapter {
   private readonly transitionMs: number;
   /** The last crossfade budget passed to `transition()` (initially the stage budget). */
   private lastCrossfadeMs: number;
+  /** Blink switch (0.6.0): default on; applied to every rig the adapter creates. */
+  private blinkEnabled = true;
 
   private session: VrmSession | null = null;
   private viewport: VrmViewport | null = null;
@@ -460,6 +480,19 @@ export class VrmAdapter implements StageAdapter {
   }
 
   /**
+   * Blink switch (0.6.0): turns the shared blink scheduler on or off. Off stops
+   * the scheduler at once and leaves the face as it is (no blink weight).
+   * Expression, visemes, stance and idle are untouched.
+   */
+  setBlink(action: SetBlinkPayload): void {
+    if (this.destroyed) return;
+    const parsed = parseSetBlinkPayload(action);
+    if (!parsed) return;
+    this.blinkEnabled = parsed.enabled;
+    this.session?.rig?.setBlinkEnabled(parsed.enabled);
+  }
+
+  /**
    * The view transform belongs to the VRM renderer work (phase 7-1): the
    * adapter reports `unsupported` instead of throwing, like the sheet adapter.
    */
@@ -515,6 +548,49 @@ export class VrmAdapter implements StageAdapter {
     return true;
   }
 
+  /**
+   * Switch garments of the mounted form B outfit without a remount (0.5.0):
+   * a loaded garment becomes visible when its id is in `garments` and hidden
+   * otherwise, the hidden nodes are recomputed from the on garments' `hides`
+   * alone, and the off garments' own meshes are hidden (the off garments stay
+   * attached to the body skeleton). Unknown ids and an action for a different
+   * appearance are ignored with a warning; forms R and S are a no-op.
+   * Expression, visemes, blink and idle motion are never touched.
+   */
+  setGarments(action: SetGarmentsPayload): void {
+    if (this.destroyed) return;
+    const session = this.session;
+    if (!session || session.form !== "b") return;
+    const parsed = parseSetGarmentsPayload(action);
+    if (!parsed) return;
+    if (session.appearanceId !== null && parsed.appearance_id !== session.appearanceId) {
+      this.warn(
+        `vrm: setGarments for appearance "${parsed.appearance_id}" ignored; the mounted appearance is "${session.appearanceId}"`,
+      );
+      return;
+    }
+
+    const onIds = new Set(parsed.garments);
+    const unknown: string[] = [];
+    for (const id of [...parsed.garments, ...parsed.garments_off]) {
+      const known = session.garments.some(
+        (garment) => garment.libraryItemId === id || garment.id === id,
+      );
+      if (!known && !unknown.includes(id)) unknown.push(id);
+    }
+    for (const id of unknown) {
+      this.warn(`vrm: setGarments ignores unknown garment "${id}"`);
+    }
+
+    for (const garment of session.garments) {
+      garment.on =
+        (garment.libraryItemId !== null && onIds.has(garment.libraryItemId)) ||
+        onIds.has(garment.id);
+    }
+    this.applyGarmentHides(session);
+    this.render(0);
+  }
+
   /** The root node of the currently loaded model (null before the first load). */
   getSceneRoot(): VrmNodeLike | null {
     return this.session?.root ?? null;
@@ -530,6 +606,12 @@ export class VrmAdapter implements StageAdapter {
       libraryItemId: this.session?.libraryItemId ?? null,
       state: this.session?.state ?? null,
       garmentIds: this.session ? this.session.garments.map((garment) => garment.id) : [],
+      garmentsOn: this.session
+        ? this.session.garments.filter((garment) => garment.on).map((garment) => garment.id)
+        : [],
+      garmentsOff: this.session
+        ? this.session.garments.filter((garment) => !garment.on).map((garment) => garment.id)
+        : [],
       hiddenNodes: this.session ? [...this.session.hiddenNodes] : [],
       warnings: [...this.warnings],
       modelLoads: this.modelLoads,
@@ -557,11 +639,13 @@ export class VrmAdapter implements StageAdapter {
     }
     return {
       form: parsed.form,
+      appearanceId: parsed.appearanceId,
       stance: parsed.stance,
       state: parsed.state,
       look: parsed.look,
       body: parsed.body,
       garments: parsed.garments,
+      garmentsOff: parsed.garmentsOff,
       issues: parsed.issues,
     };
   }
@@ -589,6 +673,7 @@ export class VrmAdapter implements StageAdapter {
       restoreVisibility(existing.authoredVisibility);
       const hidden = this.applyLookVisibility(existing.root, look, target.state);
       existing.form = target.form;
+      existing.appearanceId = target.appearanceId;
       existing.manifest = look;
       existing.state = target.state;
       existing.libraryItemId = look.libraryItemId;
@@ -607,6 +692,7 @@ export class VrmAdapter implements StageAdapter {
     const hidden = this.applyLookVisibility(model.root, look, target.state);
     this.replaceSession({
       form: target.form,
+      appearanceId: target.appearanceId,
       root: model.root,
       primary: model,
       garments: [],
@@ -642,8 +728,16 @@ export class VrmAdapter implements StageAdapter {
     const bodySkeleton = findSkeleton(bodyModel.root);
     const bodyArmature = body.armature ?? fitsBodyArmature(body.raw);
     const loadedGarments: VrmGarmentSession[] = [];
+    // Every garment of the outfit is loaded and attached at mount — the on
+    // garments visible, the off garments hidden — so a later switch never
+    // reloads the body.
+    const plannedGarments: Array<{ manifest: VrmManifest; on: boolean }> = [
+      ...target.garments.map((manifest) => ({ manifest, on: true })),
+      ...target.garmentsOff.map((manifest) => ({ manifest, on: false })),
+    ];
     try {
-      for (const garment of target.garments) {
+      for (const planned of plannedGarments) {
+        const garment = planned.manifest;
         this.recordIssues(garment.issues);
         const garmentSource = garment.source;
         const label = garment.libraryItemId ?? garmentSource?.url ?? "garment";
@@ -688,6 +782,7 @@ export class VrmAdapter implements StageAdapter {
           libraryItemId: garment.libraryItemId,
           model: garmentModel,
           manifest: garment,
+          on: planned.on,
         });
       }
     } catch (error) {
@@ -699,6 +794,7 @@ export class VrmAdapter implements StageAdapter {
 
     const session: VrmSession = {
       form: "b",
+      appearanceId: target.appearanceId,
       root: bodyModel.root,
       primary: bodyModel,
       garments: loadedGarments,
@@ -776,6 +872,7 @@ export class VrmAdapter implements StageAdapter {
   private applyGarmentHides(session: VrmSession): void {
     const hides = new Set<string>();
     for (const garment of session.garments) {
+      if (!garment.on) continue;
       for (const name of garment.manifest.hides) hides.add(name);
     }
     const roots: VrmNodeLike[] = [session.root];
@@ -783,6 +880,12 @@ export class VrmAdapter implements StageAdapter {
     const result = applyHides(roots, hides);
     for (const name of result.missing) {
       this.warn(`vrm: garment hides names node "${name}" which is not in the scene`);
+    }
+    // Off garments stay attached and skinned but every node in their subtree
+    // is hidden (their own meshes included); `applyHides` alone would show
+    // them because no on garment names them.
+    for (const garment of session.garments) {
+      if (!garment.on) setGarmentVisible(garment.model.root, false);
     }
     session.hiddenNodes = result.hidden;
   }
@@ -816,12 +919,14 @@ export class VrmAdapter implements StageAdapter {
     if (!vrm) return null;
     if (vrm.humanoid == null && vrm.expressionManager == null) return null;
     const maps = readChannelMaps(manifest?.raw);
-    return new VrmMotionRig(vrm, {
+    const rig = new VrmMotionRig(vrm, {
       idle: this.motion.idle,
       random: this.motion.random,
       expressionMap: maps.expressionMap,
       visemeMap: maps.visemeMap,
     });
+    if (!this.blinkEnabled) rig.setBlinkEnabled(false);
+    return rig;
   }
 
   private render(dtSeconds: number): void {

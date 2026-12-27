@@ -133,14 +133,18 @@ export interface VrmManifest {
 /** The parsed appearance for the VRM adapter: a document or a single look. */
 export interface ParsedVrmAppearance {
   form: "r" | "s" | "b";
+  /** The appearance binding id, when the document carried one. */
+  appearanceId: string | null;
   stance: string;
   state: string | null;
   /** The look (forms R/S); null in form B. */
   look: VrmManifest | null;
   /** The base body (form B); null in forms R/S. */
   body: VrmManifest | null;
-  /** The garments (form B), in document order. */
+  /** The garments that are on (form B), in document order. */
   garments: VrmManifest[];
+  /** The garments that are off (form B), in document order. */
+  garmentsOff: VrmManifest[];
   issues: VrmManifestIssue[];
 }
 
@@ -550,24 +554,35 @@ export function parseVrmAppearance(source: unknown): ParsedVrmAppearance | null 
       const garments = document.garments.map((garment) =>
         parseVrmManifest(garment, { formatHint: "glb" }),
       );
+      const garmentsOff = document.garments_off.map((garment) =>
+        parseVrmManifest(garment, { formatHint: "glb" }),
+      );
       return {
         form,
+        appearanceId: document.appearance_id,
         stance: document.stance,
         state: null,
         look: null,
         body,
         garments,
-        issues: [...body.issues, ...garments.flatMap((garment) => garment.issues)],
+        garmentsOff,
+        issues: [
+          ...body.issues,
+          ...garments.flatMap((garment) => garment.issues),
+          ...garmentsOff.flatMap((garment) => garment.issues),
+        ],
       };
     }
     const look = parseVrmManifest(document.look, { formatHint: "vrm" });
     return {
       form,
+      appearanceId: document.appearance_id,
       stance: document.stance,
       state: document.state,
       look,
       body: null,
       garments: [],
+      garmentsOff: [],
       issues: [...look.issues],
     };
   }
@@ -579,11 +594,13 @@ export function parseVrmAppearance(source: unknown): ParsedVrmAppearance | null 
   const look = parseVrmManifest(source, { formatHint: "vrm" });
   return {
     form: state !== null ? "s" : "r",
+    appearanceId: null,
     stance: "",
     state,
     look,
     body: null,
     garments: [],
+    garmentsOff: [],
     issues: [...look.issues],
   };
 }

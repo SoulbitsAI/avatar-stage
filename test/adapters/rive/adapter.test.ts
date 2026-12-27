@@ -903,3 +903,94 @@ describe("view transform (0.2.0)", () => {
     });
   });
 });
+
+describe("blink scheduler trigger (0.6.0)", () => {
+  const BLINK_MANIFEST = {
+    ...MANIFEST,
+    manifest: {
+      ...AUTHORED,
+      triggers: { ...AUTHORED.triggers, blink: "on_blink" },
+    },
+  };
+  const BLINK_INPUTS: FakeInputSpec[] = [
+    ...INPUTS,
+    { name: "on_blink", type: "trigger" },
+    { name: "blink", type: "trigger" },
+  ];
+
+  it("fires the declared blink trigger once per scheduler tick", async () => {
+    let call = 0;
+    // First delay 0 (1.5 s), no double blink, 6 s interval.
+    const blinkRandom = vi.fn(() => (call++ === 0 ? 0 : 1));
+    const { adapter, session } = await mounted({
+      spec: { inputs: BLINK_INPUTS },
+      manifest: BLINK_MANIFEST,
+      options: { blinkRandom },
+      state: stateWith({ expression: "neutral" }),
+    });
+    const state = stateWith({ expression: "neutral" });
+
+    for (let step = 0; step < 149; step += 1) adapter.update(state, 10);
+    expect(input(session, "on_blink").fires).toBe(0);
+    adapter.update(state, 10); // t = 1500: one fire
+    expect(input(session, "on_blink").fires).toBe(1);
+    for (let step = 0; step < 32; step += 1) adapter.update(state, 10);
+    expect(input(session, "on_blink").fires).toBe(1);
+    for (let step = 0; step < 567; step += 1) adapter.update(state, 10); // t = 7490
+    expect(input(session, "on_blink").fires).toBe(1);
+    adapter.update(state, 10); // t = 7500: second blink
+    expect(input(session, "on_blink").fires).toBe(2);
+    adapter.update(state, 10);
+    expect(input(session, "on_blink").fires).toBe(2);
+    expect(adapter.getDiagnostics().triggerFires).toBe(2);
+    // A trigger input literally named `blink` is not used when the manifest names on_blink.
+    expect(input(session, "blink").fires).toBe(0);
+  });
+
+  it("does not fire without the blink trigger input", async () => {
+    const blinkRandom = vi.fn(() => 0);
+    const { adapter } = await mounted({
+      options: { blinkRandom },
+      state: stateWith({ expression: "neutral" }),
+    });
+    const state = stateWith({ expression: "neutral" });
+    blinkRandom.mockClear();
+    for (let step = 0; step < 500; step += 1) adapter.update(state, 10);
+    expect(blinkRandom).not.toHaveBeenCalled();
+    expect(adapter.getDiagnostics().triggerFires).toBe(0);
+
+    const missing = await mounted({
+      spec: { inputs: INPUTS },
+      manifest: BLINK_MANIFEST,
+      options: { blinkRandom },
+      state: stateWith({ expression: "neutral" }),
+    });
+    for (let step = 0; step < 500; step += 1) missing.adapter.update(state, 10);
+    expect(missing.adapter.getDiagnostics().triggerFires).toBe(0);
+  });
+
+  it("falls back to a trigger named blink and honours setBlink", async () => {
+    let call = 0;
+    const blinkRandom = vi.fn(() => (call++ === 0 ? 0 : 1));
+    const { adapter, session } = await mounted({
+      spec: { inputs: BLINK_INPUTS },
+      manifest: { ...MANIFEST, manifest: AUTHORED },
+      options: { blinkRandom },
+      state: stateWith({ expression: "neutral" }),
+    });
+    const state = stateWith({ expression: "neutral" });
+
+    for (let step = 0; step < 150; step += 1) adapter.update(state, 10);
+    expect(input(session, "blink").fires).toBe(1);
+
+    adapter.setBlink({ enabled: false });
+    for (let step = 0; step < 1000; step += 1) adapter.update(state, 10);
+    expect(input(session, "blink").fires).toBe(1);
+
+    adapter.setBlink({ enabled: true });
+    for (let step = 0; step < 599; step += 1) adapter.update(state, 10);
+    expect(input(session, "blink").fires).toBe(1);
+    adapter.update(state, 10);
+    expect(input(session, "blink").fires).toBe(2);
+  });
+});

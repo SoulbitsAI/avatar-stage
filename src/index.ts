@@ -21,6 +21,8 @@ export {
   fromEngineEvent,
   isStageEvent,
   isStageEventType,
+  parseSetBlinkPayload,
+  parseSetGarmentsPayload,
   type ActiveDyad,
   type AiExpressionUpdateEvent,
   type AppearancePreview,
@@ -47,6 +49,10 @@ export {
   type RegisterEntryPayload,
   type RegisterPayload,
   type RequestCapabilitiesPayload,
+  type SetBlinkEvent,
+  type SetBlinkPayload,
+  type SetGarmentsEvent,
+  type SetGarmentsPayload,
   type SnapshotEvent,
   type StageEvent,
   type StageEventBase,
@@ -60,6 +66,24 @@ export {
   type ViewChangeEvent,
   type ViewChangePayload,
 } from "./events.js";
+
+export {
+  BLINK_CLOSE_MS,
+  BLINK_DOUBLE_GAP_MAX_MS,
+  BLINK_DOUBLE_GAP_MIN_MS,
+  BLINK_DOUBLE_PROBABILITY,
+  BLINK_DURATION_MS,
+  BLINK_FIRST_MAX_MS,
+  BLINK_FIRST_MIN_MS,
+  BLINK_HOLD_MS,
+  BLINK_INTERVAL_MAX_MS,
+  BLINK_INTERVAL_MIN_MS,
+  BLINK_OPEN_MS,
+  BlinkScheduler,
+  type BlinkSchedulerOptions,
+  type BlinkUpdate,
+  type BlinkUpdateOptions,
+} from "./blink.js";
 
 export {
   NEUTRAL_EXPRESSION_KEY,

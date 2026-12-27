@@ -124,6 +124,12 @@ export interface RiveManifest {
   /** Activity triggers, each `null` when the manifest does not declare one. */
   triggers: RiveTriggerMap;
   /**
+   * The blink trigger input declared under `triggers.blink` (0.6.0), or `null`.
+   * When absent, the adapter still fires an input literally named `blink` on
+   * the state machine when it is a trigger; a rig without it gets nothing.
+   */
+  blinkTrigger?: string | null;
+  /**
    * Resolved view presets (`views` grammar, 0.2.0): always includes `body`
    * and `face` (defaults, or derived from `anchors`), overlaid with the
    * declared `views` entries.
@@ -347,6 +353,23 @@ function collectTriggers(
   return triggers;
 }
 
+function collectBlinkTrigger(raw: unknown, issues: RiveManifestIssue[]): string | null {
+  if (!isRecord(raw)) return null;
+  const value = raw.blink;
+  if (value === undefined || value === null) return null;
+  const mapping = normalizeMapping(value);
+  if (!mapping) {
+    issues.push({
+      code: "malformed_trigger",
+      severity: "warning",
+      path: "triggers.blink",
+      message: "triggers.blink has no usable `input`; ignored",
+    });
+    return null;
+  }
+  return mapping.input;
+}
+
 // ---------------------------------------------------------------------------
 // asset resolution
 // ---------------------------------------------------------------------------
@@ -522,6 +545,7 @@ export function parseRiveManifest(source: unknown): RiveManifest {
   const visemes = collectVisemes(doc.visemes ?? doc.viseme_map, issues);
   const stances = collectMappings(doc.stances ?? doc.stance_mappings, "stances", issues);
   const triggers = collectTriggers(doc.triggers, issues);
+  const blinkTrigger = collectBlinkTrigger(doc.triggers, issues);
 
   // View presets (`views`, 0.2.0): tolerant parse + structured issues; a
   // manifest without `views` gets the documented defaults (0.1.3 behaviour).
@@ -599,6 +623,7 @@ export function parseRiveManifest(source: unknown): RiveManifest {
     visemes,
     stances,
     triggers,
+    blinkTrigger,
     views,
     defaultState,
     source: resolvedSource,

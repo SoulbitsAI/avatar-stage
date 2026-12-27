@@ -16,6 +16,7 @@ import {
   type StageAdapter,
   type StageMountTarget,
 } from "../src/adapter.js";
+import { BRIDGE_CHANNEL, channelOf } from "../src/bridge.js";
 import { StageError, createStage, type CreateStageOptions, type Stage } from "../src/stage.js";
 import type { AvatarStageState } from "../src/reducer.js";
 import type { StageEvent } from "../src/events.js";
@@ -70,6 +71,10 @@ class RecordingAdapter implements StageAdapter {
         ? (view as { center: [number, number]; scale: number })
         : { center: [0.5, 0.5] as [number, number], scale: 1 };
     return { ok: true, view: resolved, applied: true };
+  }
+
+  setBlink(action: { enabled: boolean }): void {
+    this.calls.push({ name: "setBlink", payload: action });
   }
 
   destroy(): void {
@@ -753,5 +758,48 @@ describe("view: auto-zoom, events and adapter contract (0.2.0)", () => {
     // Complete the retarget and verify the current view arrives at the new target.
     stage.tick(300);
     expect(stage.snapshot().view.current).toEqual({ center: [0.5, 0.5], scale: 1.5 });
+  });
+});
+
+describe("setBlink action (0.6.0)", () => {
+  it("dispatches setBlink to the mounted adapter and leaves state untouched", async () => {
+    const { stage, adapter } = await created();
+    const before = stage.snapshot();
+    adapter.calls.length = 0;
+
+    stage.dispatch({ type: "setBlink", payload: { enabled: false } });
+    stage.tick(0);
+    expect(adapter.calls.filter((call) => call.name === "setBlink")).toEqual([
+      { name: "setBlink", payload: { enabled: false } },
+    ]);
+    expect(stage.snapshot().expression).toEqual(before.expression);
+    expect(stage.snapshot().appearance).toEqual(before.appearance);
+    expect(stage.snapshot().speaking).toEqual(before.speaking);
+
+    adapter.calls.length = 0;
+    stage.setBlink({ enabled: true });
+    stage.tick(16);
+    expect(adapter.calls.filter((call) => call.name === "setBlink")).toEqual([
+      { name: "setBlink", payload: { enabled: true } },
+    ]);
+  });
+
+  it("rejects a malformed setBlink payload with a warning", async () => {
+    const { stage, adapter } = await created();
+    adapter.calls.length = 0;
+    stage.dispatch({ type: "setBlink", payload: { enabled: "yes" } } as never);
+    stage.tick(0);
+    expect(adapter.calls.filter((call) => call.name === "setBlink")).toEqual([]);
+    expect(stage.snapshot().warnings.map((warning) => warning.code)).toContain("unhandled_event");
+  });
+
+  it("routes setBlink on the appearance bridge channel", () => {
+    expect(
+      channelOf({
+        v: 1,
+        type: "stage/event",
+        event: { type: "setBlink", payload: { enabled: false } },
+      }),
+    ).toBe(BRIDGE_CHANNEL.APPEARANCE);
   });
 });

@@ -39,7 +39,14 @@ import {
   type AvatarStageState,
   type StageWarning,
 } from "./reducer.js";
-import { STAGE_LOCAL_EVENT_TYPE, type AvatarStateSnapshot } from "./events.js";
+import {
+  STAGE_LOCAL_EVENT_TYPE,
+  parseSetBlinkPayload,
+  parseSetGarmentsPayload,
+  type AvatarStateSnapshot,
+  type SetBlinkPayload,
+  type SetGarmentsPayload,
+} from "./events.js";
 import { normalizeViseme } from "./viseme.js";
 import {
   VIEW_TRANSITION_MS,
@@ -231,6 +238,17 @@ export interface Stage {
   setView(view: ViewTarget, options?: StageViewOptions): void;
   /** Resolved view presets of the loaded manifest (defaults before any load). */
   getViews(): Readonly<ViewPresets>;
+  /**
+   * Switch garments of the mounted form B outfit without a remount (0.5.0):
+   * queues a `setGarments` action for the mounted adapter. Unknown ids are
+   * ignored with an adapter warning; forms R and S ignore the action.
+   */
+  setGarments(action: SetGarmentsPayload): void;
+  /**
+   * Turn the stage blink scheduler on or off (0.6.0): queues a `setBlink`
+   * action (`{ enabled: boolean }`) for the mounted adapter without a remount.
+   */
+  setBlink(action: SetBlinkPayload): void;
   /** Stop, release the adapter. Idempotent. */
   destroy(): void;
 }
@@ -564,6 +582,7 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
   // replaces both (and after a failed swap there is no adapter until a later
   // load creates one again).
   let currentVariant = variant;
+  let blinkEnabled = true;
   let adapter: StageAdapter | null = factory({
     target: options.canvas,
     transitionMs,
@@ -574,13 +593,18 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
   let mountTarget: StageMountTarget | undefined = options.canvas;
 
   /** Create an adapter for `nextFactory` with the stage's create options. */
-  const createAdapter = (nextFactory: StageAdapterFactory): StageAdapter =>
-    nextFactory({
+  const createAdapter = (nextFactory: StageAdapterFactory): StageAdapter => {
+    const created = nextFactory({
       target: mountTarget,
       transitionMs,
       now: clock,
       options: options.adapterOptions,
     });
+    // Adapters default to blinking enabled; only a disabled switch needs to be
+    // carried over to a replacement adapter.
+    if (!blinkEnabled) created.setBlink?.({ enabled: false });
+    return created;
+  };
 
   const scheduler = options.scheduler ?? defaultFrameScheduler();
 
@@ -783,6 +807,17 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
           lastViewDuration =
             typeof hint === "number" && Number.isFinite(hint) ? Math.max(0, hint) : undefined;
           next = reduce(next, resolveQueuedViewEvent(event));
+        } else if (event.type === STAGE_LOCAL_EVENT_TYPE.SET_GARMENTS) {
+          const action = parseSetGarmentsPayload(event.payload);
+          next = reduce(next, event);
+          if (action) adapter?.setGarments?.(action);
+        } else if (event.type === STAGE_LOCAL_EVENT_TYPE.SET_BLINK) {
+          const action = parseSetBlinkPayload(event.payload);
+          next = reduce(next, event);
+          if (action) {
+            blinkEnabled = action.enabled;
+            adapter?.setBlink?.(action);
+          }
         } else {
           next = reduce(next, event);
         }
@@ -1003,6 +1038,20 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
         copy[name] = cloneViewPreset(preset);
       }
       return copy;
+    },
+    setGarments: (action) => {
+      emit({
+        type: STAGE_LOCAL_EVENT_TYPE.SET_GARMENTS,
+        payload: action,
+        t: clock(),
+      });
+    },
+    setBlink: (action) => {
+      emit({
+        type: STAGE_LOCAL_EVENT_TYPE.SET_BLINK,
+        payload: action,
+        t: clock(),
+      });
     },
     destroy: () => {
       if (destroyed) return;

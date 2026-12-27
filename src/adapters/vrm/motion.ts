@@ -20,8 +20,10 @@
  *     (`joy`, `sadness`, …) resolve through `VRM_EMOTION_ALIASES` after
  *     `expression_map` and before the plain preset name. Written in `update()`,
  *     scaled by the mouth-wins factor.
- *   - **Blink** — `setValue('blink', w)`, written in `update()`; skipped when
- *     the model has no `blink` expression.
+ *   - **Blink** — `setValue('blink', w)`, written in `update()`; the timing
+ *     comes from the shared `BlinkScheduler` (`src/blink.ts`, 0.6.0): close
+ *     80 ms, hold 70 ms, open 170 ms, varied intervals and occasional double
+ *     blinks; skipped when the model has no `blink` expression.
  *   - **Mouth (viseme channel)** — only the five VRM 1.0 viseme presets
  *     (`aa`, `ih`, `ou`, `ee`, `oh`) and a manifest `viseme_map` target are
  *     ever written. `sil` with no manifest mapping is silence (all viseme
@@ -37,6 +39,7 @@
  * currently applied (from the previous `setSpeaking()`).
  */
 
+import { BlinkScheduler } from "../../blink.js";
 import {
   VRM1_VISEME_PRESETS,
   envelopeStep,
@@ -191,12 +194,6 @@ export const VRM_IDLE_MOTION: readonly VrmIdleMotionEntry[] = [
 const DEG_TO_RAD = Math.PI / 180;
 const TWO_PI = Math.PI * 2;
 
-const BLINK_CLOSE_MS = 70;
-const BLINK_HOLD_MS = 40;
-const BLINK_OPEN_MS = 110;
-const BLINK_MIN_DELAY_S = 2;
-const BLINK_MAX_DELAY_S = 6;
-
 /** Mouth envelope: ~40 ms attack, ~120 ms release (the core's default). */
 const MOUTH_ENVELOPE: EnvelopeOptions = { attackMs: 40, releaseMs: 120 };
 
@@ -255,7 +252,6 @@ export class VrmMotionRig {
   private readonly expressionManager: VrmExpressionManagerLike | null;
   private readonly expressionMap: Record<string, string>;
   private readonly visemeMap: Record<string, string>;
-  private readonly random: () => number;
 
   private readonly tracks: MotionTrack[];
   private readonly hasRestPose: boolean;
@@ -272,6 +268,7 @@ export class VrmMotionRig {
   private readonly visemeIndex = new Map<string, number>();
 
   private readonly hasBlink: boolean;
+  private readonly blinkScheduler: BlinkScheduler | null;
   private readonly envelopeOptions: EnvelopeOptions = { attackMs: 0, releaseMs: 0 };
 
   private elapsedSeconds = 0;
@@ -282,8 +279,6 @@ export class VrmMotionRig {
   private activeExpressionPreset: string | null = null;
   private expressionCrossfadeMs = 0;
 
-  private blinkStartAt: number | null = null;
-  private nextBlinkAt = Number.POSITIVE_INFINITY;
   private blinkWeight = 0;
 
   constructor(vrm: VrmLike | null | undefined, options: VrmMotionOptions = {}) {
@@ -291,7 +286,6 @@ export class VrmMotionRig {
     this.expressionManager = vrm?.expressionManager ?? null;
     this.expressionMap = options.expressionMap ?? {};
     this.visemeMap = options.visemeMap ?? {};
-    this.random = typeof options.random === "function" ? options.random : Math.random;
 
     // --- bones: bind the rest and idle tables once -------------------------
     const nodeCache = new Map<string, VrmBoneNodeLike | null>();
@@ -381,11 +375,16 @@ export class VrmMotionRig {
     visemeNames.forEach((name, index) => this.visemeIndex.set(name, index));
 
     // --- blink ----------------------------------------------------------------
+    // The shared stage blink scheduler (0.6.0): varied intervals, double blink
+    // and the 80/70/170 ms curve. Only created when the model has a `blink`
+    // expression, so the random source is never consumed otherwise.
     this.hasBlink =
       this.expressionManager !== null &&
       typeof this.expressionManager.setValue === "function" &&
       this.hasExpression("blink");
-    if (this.hasBlink) this.nextBlinkAt = this.sampleBlinkDelay();
+    this.blinkScheduler = this.hasBlink
+      ? new BlinkScheduler({ random: options.random })
+      : null;
   }
 
   /**
@@ -439,8 +438,17 @@ export class VrmMotionRig {
       this.emotionCurrent[i] = next;
     }
 
-    this.updateBlink();
+    this.updateBlink(dt);
     this.applyExpressionAndBlink();
+  }
+
+  /**
+   * Turn the shared blink scheduler on or off (0.6.0). Disabling stops the
+   * schedule at once and leaves the face as it is (no blink weight).
+   */
+  setBlinkEnabled(enabled: boolean): void {
+    this.blinkScheduler?.setEnabled(enabled);
+    if (!enabled) this.blinkWeight = 0;
   }
 
   /**
@@ -608,45 +616,21 @@ export class VrmMotionRig {
     return this.findVisemeIndex(toVrm1Preset(viseme));
   }
 
-  private updateBlink(): void {
-    if (!this.hasBlink) {
+  private updateBlink(dtMs: number): void {
+    if (!this.hasBlink || !this.blinkScheduler) {
       this.blinkWeight = 0;
       return;
     }
-    if (this.blinkStartAt === null && this.elapsedSeconds >= this.nextBlinkAt) {
-      this.blinkStartAt = this.nextBlinkAt;
-    }
-    if (this.blinkStartAt === null) {
-      this.blinkWeight = 0;
-      return;
-    }
-    const ms = (this.elapsedSeconds - this.blinkStartAt) * 1000;
-    let weight = 0;
-    if (ms < BLINK_CLOSE_MS) {
-      weight = ms / BLINK_CLOSE_MS;
-    } else if (ms < BLINK_CLOSE_MS + BLINK_HOLD_MS) {
-      weight = 1;
-    } else if (ms < BLINK_CLOSE_MS + BLINK_HOLD_MS + BLINK_OPEN_MS) {
-      weight = 1 - (ms - BLINK_CLOSE_MS - BLINK_HOLD_MS) / BLINK_OPEN_MS;
-    } else {
-      weight = 0;
-      this.blinkStartAt = null;
-      this.nextBlinkAt = this.elapsedSeconds + this.sampleBlinkDelay();
-    }
-    this.blinkWeight = clamp01(weight);
-  }
-
-  private sampleBlinkDelay(): number {
-    let sample = 0;
+    const documentLike = (
+      globalThis as { document?: { hidden?: boolean; visibilityState?: string } }
+    ).document;
+    const hidden =
+      documentLike?.hidden === true || documentLike?.visibilityState === "hidden";
     try {
-      sample = this.random();
+      this.blinkWeight = clamp01(this.blinkScheduler.update(dtMs, { hidden }).weight);
     } catch {
-      sample = 0;
+      this.blinkWeight = 0;
     }
-    if (typeof sample !== "number" || !Number.isFinite(sample)) sample = 0;
-    if (sample < 0) sample = 0;
-    else if (sample > 1) sample = 1;
-    return BLINK_MIN_DELAY_S + sample * (BLINK_MAX_DELAY_S - BLINK_MIN_DELAY_S);
   }
 
   private applyExpressionAndBlink(): void {

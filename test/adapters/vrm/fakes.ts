@@ -350,6 +350,7 @@ export function lookDocument(options: {
     look: options.look,
     body: null,
     garments: [],
+    garments_off: [],
     state: options.state ?? null,
   };
 }
@@ -359,6 +360,7 @@ export function bodyDocument(options: {
   appearanceId?: string;
   body: Record<string, unknown>;
   garments: Array<Record<string, unknown>>;
+  garmentsOff?: Array<Record<string, unknown>>;
 }): Record<string, unknown> {
   return {
     appearance_id: options.appearanceId ?? "appearance-1",
@@ -370,6 +372,7 @@ export function bodyDocument(options: {
     look: null,
     body: options.body,
     garments: options.garments,
+    garments_off: options.garmentsOff ?? [],
     state: null,
   };
 }

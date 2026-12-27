@@ -783,3 +783,340 @@ describe("VrmAdapter — expression reconciliation on update", () => {
   });
 });
 
+describe("VrmAdapter — garment switches (0.5.0)", () => {
+  function outfit(options: { braOn?: boolean; topOn?: boolean } = {}) {
+    const { adapter, loader, viewport, log } = makeAdapter();
+    const body = bodyRoot(["body_skin", "body_cover_mune", "body_cover_top"]);
+    const bra = garmentRoot(["bra_cover_top"]);
+    const top = garmentRoot(["top_cover"]);
+    loader.add("/api/avatar/assets/body-1-model", { root: body.root });
+    loader.add("/api/avatar/assets/garment-bra-model", { root: bra.root });
+    loader.add("/api/avatar/assets/garment-top-model", { root: top.root });
+    const braLook = garmentLook({
+      id: "garment-bra",
+      manifest: { armature: ARMATURE, attach: "skinned", hides: ["body_cover_mune"] },
+    });
+    const topLook = garmentLook({
+      id: "garment-top",
+      manifest: {
+        armature: ARMATURE,
+        attach: "skinned",
+        hides: ["body_cover_top", "bra_cover_top"],
+      },
+    });
+    const braOn = options.braOn ?? true;
+    const topOn = options.topOn ?? true;
+    const doc = bodyDocument({
+      body: bodyLook(),
+      garments: [...(braOn ? [braLook] : []), ...(topOn ? [topLook] : [])],
+      garmentsOff: [...(braOn ? [] : [braLook]), ...(topOn ? [] : [topLook])],
+    });
+    return { adapter, loader, viewport, log, body, bra, top, doc };
+  }
+
+  it("loads and attaches every garment at mount: on visible, off hidden", async () => {
+    const { adapter, loader, body, bra, top, doc } = outfit({ braOn: true, topOn: false });
+    await adapter.loadAppearance(asManifest(doc));
+    await adapter.mount(TARGET, STATE);
+
+    expect(loader.calls).toEqual([
+      { url: "/api/avatar/assets/body-1-model", format: "vrm" },
+      { url: "/api/avatar/assets/garment-bra-model", format: "glb" },
+      { url: "/api/avatar/assets/garment-top-model", format: "glb" },
+    ]);
+    expect(body.root.children).toContain(bra.root);
+    expect(body.root.children).toContain(top.root);
+    expect(adapter.getDiagnostics()).toMatchObject({
+      form: "b",
+      garmentIds: ["garment-bra", "garment-top"],
+      garmentsOn: ["garment-bra"],
+      garmentsOff: ["garment-top"],
+      hiddenNodes: ["body_cover_mune"],
+    });
+    // On garment visible; its hides applied.
+    expect(bra.root.visible).toBe(true);
+    expect(bra.root.find("GarmentMesh")?.visible).toBe(true);
+    expect(bra.root.find("bra_cover_top")?.visible).toBe(true);
+    expect(body.root.find("body_cover_mune")?.visible).toBe(false);
+    expect(body.root.find("body_cover_top")?.visible).toBe(true);
+    // Off garment attached but every node hidden; its hides not applied.
+    expect(top.root.visible).toBe(false);
+    expect(top.root.find("GarmentMesh")?.visible).toBe(false);
+    expect(top.root.find("top_cover")?.visible).toBe(false);
+  });
+
+  it("switching a garment off hides its meshes and shows the nodes it hid", async () => {
+    const { adapter, body, bra, top, doc } = outfit();
+    await adapter.loadAppearance(asManifest(doc));
+    expect(body.root.find("body_cover_mune")?.visible).toBe(false);
+    expect(body.root.find("body_cover_top")?.visible).toBe(false);
+    expect(bra.root.find("bra_cover_top")?.visible).toBe(false);
+
+    adapter.setGarments({
+      appearance_id: "appearance-1",
+      garments: ["garment-top"],
+      garments_off: ["garment-bra"],
+    });
+
+    expect(adapter.getDiagnostics()).toMatchObject({
+      garmentsOn: ["garment-top"],
+      garmentsOff: ["garment-bra"],
+    });
+    // The bra's hides are gone: the body node it covered shows again.
+    expect(body.root.find("body_cover_mune")?.visible).toBe(true);
+    expect(body.root.find("body_cover_top")?.visible).toBe(false);
+    // The off bra is hidden, mesh included.
+    expect(bra.root.visible).toBe(false);
+    expect(bra.root.find("GarmentMesh")?.visible).toBe(false);
+    expect(bra.root.find("bra_cover_top")?.visible).toBe(false);
+    // The top is still on and visible.
+    expect(top.root.visible).toBe(true);
+    expect(top.root.find("GarmentMesh")?.visible).toBe(true);
+  });
+
+  it("all garments off shows the bare body with no hidden node", async () => {
+    const { adapter, body, bra, top, doc } = outfit();
+    await adapter.loadAppearance(asManifest(doc));
+    adapter.setGarments({
+      appearance_id: "appearance-1",
+      garments: [],
+      garments_off: ["garment-bra", "garment-top"],
+    });
+
+    expect(body.root.find("body_skin")?.visible).toBe(true);
+    expect(body.root.find("body_cover_mune")?.visible).toBe(true);
+    expect(body.root.find("body_cover_top")?.visible).toBe(true);
+    expect(adapter.getDiagnostics()).toMatchObject({
+      garmentsOn: [],
+      garmentsOff: ["garment-bra", "garment-top"],
+      hiddenNodes: [],
+    });
+    expect(bra.root.visible).toBe(false);
+    expect(top.root.visible).toBe(false);
+  });
+
+  it("taking the top off shows the bra's node it covered while the bra stays on", async () => {
+    const { adapter, body, bra, top, doc } = outfit();
+    await adapter.loadAppearance(asManifest(doc));
+    expect(bra.root.find("bra_cover_top")?.visible).toBe(false);
+
+    adapter.setGarments({
+      appearance_id: "appearance-1",
+      garments: ["garment-bra"],
+      garments_off: ["garment-top"],
+    });
+
+    expect(body.root.find("body_cover_mune")?.visible).toBe(false);
+    expect(body.root.find("body_cover_top")?.visible).toBe(true);
+    expect(bra.root.find("bra_cover_top")?.visible).toBe(true);
+    expect(bra.root.find("GarmentMesh")?.visible).toBe(true);
+    expect(top.root.visible).toBe(false);
+    expect(adapter.getDiagnostics().hiddenNodes).toEqual(["body_cover_mune"]);
+  });
+
+  it("ignores unknown garment ids with a warning", async () => {
+    const { adapter, log, doc } = outfit();
+    await adapter.loadAppearance(asManifest(doc));
+    adapter.setGarments({
+      appearance_id: "appearance-1",
+      garments: ["garment-bra", "ghost-garment"],
+      garments_off: ["garment-top", "phantom-garment"],
+    });
+
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("ghost-garment"));
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("phantom-garment"));
+    expect(adapter.getDiagnostics()).toMatchObject({
+      garmentsOn: ["garment-bra"],
+      garmentsOff: ["garment-top"],
+    });
+    const warnings = adapter.getDiagnostics().warnings.join("\n");
+    expect(warnings).toContain("ghost-garment");
+    expect(warnings).toContain("phantom-garment");
+  });
+
+  it("ignores an action for a different appearance with a warning", async () => {
+    const { adapter, log, body, doc } = outfit();
+    await adapter.loadAppearance(asManifest(doc));
+    adapter.setGarments({
+      appearance_id: "appearance-other",
+      garments: [],
+      garments_off: ["garment-bra", "garment-top"],
+    });
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("appearance-other"));
+    expect(adapter.getDiagnostics()).toMatchObject({
+      garmentsOn: ["garment-bra", "garment-top"],
+      garmentsOff: [],
+    });
+    expect(body.root.find("body_cover_mune")?.visible).toBe(false);
+  });
+
+  it("leaves expression, speaking, blink and idle state untouched", async () => {
+    const { adapter, loader, body, doc } = outfit();
+    const manager = new FakeExpressionManager([...VRM1_STANDARD_EXPRESSIONS, "joy"]);
+    loader.add("/api/avatar/assets/body-1-model", {
+      root: body.root,
+      vrm: {
+        scene: body.root,
+        humanoid: new FakeHumanoid(["leftUpperArm"]),
+        expressionManager: manager,
+      },
+    });
+    const withMap = bodyDocument({
+      body: bodyLook({
+        manifest: { armature: ARMATURE, expression_map: { happy: "joy" } },
+      }),
+      garments: (doc.garments as Array<Record<string, unknown>>) ?? [],
+      garmentsOff: (doc.garments_off as Array<Record<string, unknown>>) ?? [],
+    });
+    await adapter.loadAppearance(asManifest(withMap));
+    await adapter.mount(TARGET, STATE);
+
+    const happy = withExpression("happy");
+    adapter.transition(happy, { crossfadeMs: 0, reason: "expression" });
+    adapter.update(happy, 16);
+    expect(manager.value("joy")).toBe(1);
+    const motionBefore = adapter.getDiagnostics().motion;
+    manager.clearWrites();
+
+    adapter.setGarments({
+      appearance_id: "appearance-1",
+      garments: ["garment-bra"],
+      garments_off: ["garment-top"],
+    });
+
+    // setGarments itself never advances the rig or writes an expression/viseme.
+    expect(manager.writes).toEqual([]);
+    expect(adapter.getDiagnostics().motion).toEqual(motionBefore);
+    expect(adapter.getDiagnostics().motion.expression).toBe("joy");
+
+    // The following frames keep the expression.
+    adapter.update(happy, 16);
+    expect(manager.value("joy")).toBe(1);
+    expect(adapter.getDiagnostics().motion.expression).toBe("joy");
+  });
+
+  it("is a no-op for forms R and S", async () => {
+    const { adapter, loader, log } = makeAdapter();
+    const { root } = stateRoot();
+    loader.add("/api/avatar/assets/look-s-model", { root });
+    await adapter.loadAppearance(
+      asManifest(lookDocument({ look: lookWithStates(), state: "alt" })),
+    );
+    await adapter.mount(TARGET, STATE);
+    const before = adapter.getDiagnostics();
+    expect(() =>
+      adapter.setGarments({
+        appearance_id: "appearance-1",
+        garments: [],
+        garments_off: ["garment-top"],
+      }),
+    ).not.toThrow();
+    expect(log).not.toHaveBeenCalled();
+    expect(adapter.getDiagnostics()).toMatchObject({
+      form: "s",
+      garmentIds: [],
+      garmentsOn: [],
+      garmentsOff: [],
+      hiddenNodes: before.hiddenNodes,
+    });
+
+    const formR = makeAdapter();
+    const rRoot = new FakeNode("LookRoot");
+    formR.loader.add("/api/avatar/assets/look-r-model", { root: rRoot });
+    const lookR = resolvedLook({
+      id: "look-r",
+      manifest: {},
+      assets: [modelAsset("m", "/api/avatar/assets/look-r-model")],
+    });
+    await formR.adapter.loadAppearance(asManifest(lookDocument({ look: lookR })));
+    const rBefore = formR.adapter.getDiagnostics();
+    expect(() =>
+      formR.adapter.setGarments({
+        appearance_id: "appearance-1",
+        garments: ["garment-top"],
+        garments_off: [],
+      }),
+    ).not.toThrow();
+    expect(formR.log).not.toHaveBeenCalled();
+    expect(formR.adapter.getDiagnostics()).toMatchObject({
+      form: "r",
+      garmentIds: [],
+      garmentsOn: [],
+      garmentsOff: [],
+      hiddenNodes: rBefore.hiddenNodes,
+    });
+  });
+});
+
+describe("VrmAdapter — blink switch (0.6.0)", () => {
+  function blinkModel() {
+    const root = new FakeNode("LookRoot");
+    const manager = new FakeExpressionManager([...VRM1_STANDARD_EXPRESSIONS]);
+    const humanoid = new FakeHumanoid(["leftUpperArm"]);
+    return { root, manager, vrm: { scene: root, humanoid, expressionManager: manager } };
+  }
+
+  function blinkLook(id = "look-r") {
+    return resolvedLook({
+      id,
+      manifest: {},
+      assets: [modelAsset(`${id}-model`, `/api/avatar/assets/${id}-model`)],
+    });
+  }
+
+  it("turns the shared blink scheduler off and on for the rig", async () => {
+    let call = 0;
+    // First delay 0 (1.5 s); no double blink; 6 s intervals.
+    const random = vi.fn(() => (call++ === 0 ? 0 : 1));
+    const { adapter, loader } = makeAdapter({ motion: { random } });
+    const model = blinkModel();
+    loader.add("/api/avatar/assets/look-r-model", { root: model.root, vrm: model.vrm });
+    await adapter.loadAppearance(asManifest(lookDocument({ look: blinkLook() })));
+    await adapter.mount(TARGET, STATE);
+
+    adapter.update(STATE, 1490);
+    expect(model.manager.value("blink")).toBe(0);
+    adapter.update(STATE, 10); // trigger at 1500, weight 0 at the start
+    expect(model.manager.writesFor("blink").length).toBeGreaterThan(0);
+    adapter.update(STATE, 40);
+    expect(model.manager.value("blink")).toBeCloseTo(0.5, 9);
+
+    adapter.setBlink({ enabled: false });
+    adapter.update(STATE, 0);
+    expect(model.manager.value("blink")).toBe(0);
+    model.manager.clearWrites();
+    for (let step = 0; step < 100; step += 1) adapter.update(STATE, 100);
+    expect(model.manager.writesFor("blink").every((weight) => weight === 0)).toBe(true);
+
+    adapter.setBlink({ enabled: true });
+    for (let step = 0; step < 100; step += 1) adapter.update(STATE, 100);
+    expect(Math.max(...model.manager.writesFor("blink"))).toBe(1);
+  });
+
+  it("applies setBlink to rigs created later and works on forms R and S", async () => {
+    const { adapter, loader } = makeAdapter();
+    adapter.setBlink({ enabled: false });
+    const modelR = blinkModel();
+    loader.add("/api/avatar/assets/look-r-model", { root: modelR.root, vrm: modelR.vrm });
+    await adapter.loadAppearance(asManifest(lookDocument({ look: blinkLook() })));
+    await adapter.mount(TARGET, STATE);
+    for (let step = 0; step < 100; step += 1) adapter.update(withExpression("happy"), 100);
+    expect(modelR.manager.value("blink")).toBe(0);
+    expect(adapter.getDiagnostics()).toMatchObject({ form: "r", state: null });
+
+    const { adapter: adapterS, loader: loaderS } = makeAdapter();
+    const modelS = blinkModel();
+    loaderS.add("/api/avatar/assets/look-s-model", { root: modelS.root, vrm: modelS.vrm });
+    await adapterS.loadAppearance(
+      asManifest(lookDocument({ look: lookWithStates(), state: "alt" })),
+    );
+    await adapterS.mount(TARGET, STATE);
+    const expressionBefore = adapterS.getDiagnostics().motion.expression;
+    adapterS.setBlink({ enabled: false });
+    for (let step = 0; step < 100; step += 1) adapterS.update(STATE, 100);
+    expect(modelS.manager.value("blink")).toBe(0);
+    expect(adapterS.getDiagnostics()).toMatchObject({ form: "s", state: "alt" });
+    expect(adapterS.getDiagnostics().motion.expression).toBe(expressionBefore);
+  });
+});
+

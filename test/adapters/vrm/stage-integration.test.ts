@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { getAdapterFactory, hasAdapter, resetAdapterRegistry } from "../../../src/adapter.js";
+import { BRIDGE_CHANNEL, channelOf } from "../../../src/bridge.js";
 import { createStage, type Stage } from "../../../src/stage.js";
 import { VrmAdapter, registerVrmAdapter } from "../../../src/adapters/vrm/adapter.js";
 import "../../../src/adapters/vrm/index.js";
@@ -75,6 +76,111 @@ describe("createStage + vrm adapter", () => {
       garmentIds: ["garment-top"],
     });
     expect(bodyRoot.children).toContain(garmentRoot);
+  });
+
+  it("switches garments through the setGarments action without reloading the body", async () => {
+    const loader = new FakeModelLoader();
+    const bodyRoot = new FakeNode("BodyRoot");
+    bodyRoot.add(new FakeNode("body_skin"));
+    bodyRoot.add(new FakeNode("body_cover_mune"));
+    bodyRoot.add(new FakeNode("body_cover_top"));
+    const braRoot = new FakeNode("BraRoot");
+    const topRoot = new FakeNode("TopRoot");
+    loader.add("/api/avatar/assets/body-1-model", { root: bodyRoot });
+    loader.add("/api/avatar/assets/garment-bra-model", { root: braRoot });
+    loader.add("/api/avatar/assets/garment-top-model", { root: topRoot });
+    const document = bodyDocument({
+      body: bodyLook(),
+      garments: [
+        garmentLook({
+          id: "garment-bra",
+          manifest: { armature: ARMATURE, attach: "skinned", hides: ["body_cover_mune"] },
+        }),
+      ],
+      garmentsOff: [
+        garmentLook({
+          id: "garment-top",
+          manifest: { armature: ARMATURE, attach: "skinned", hides: ["body_cover_top"] },
+        }),
+      ],
+    });
+
+    stage = await createStage({
+      manifest: document as never,
+      transitionMs: 300,
+      now: () => 0,
+      adapterOptions: {
+        loadModel: loader.load,
+        createViewport: () => null,
+        log: () => {},
+      },
+    });
+    const adapter = stage.adapter as VrmAdapter;
+    expect(loader.calls).toHaveLength(3);
+    expect(bodyRoot.find("body_cover_mune")?.visible).toBe(false);
+    expect(bodyRoot.find("body_cover_top")?.visible).toBe(true);
+    const expressionBefore = stage.getState().expression.key;
+
+    stage.setGarments({
+      appearance_id: "appearance-1",
+      garments: ["garment-top"],
+      garments_off: ["garment-bra"],
+    });
+    stage.tick(0);
+
+    expect(loader.calls).toHaveLength(3);
+    expect(bodyRoot.find("body_cover_mune")?.visible).toBe(true);
+    expect(bodyRoot.find("body_cover_top")?.visible).toBe(false);
+    expect(braRoot.visible).toBe(false);
+    expect(topRoot.visible).toBe(true);
+    expect(adapter.getDiagnostics()).toMatchObject({
+      garmentsOn: ["garment-top"],
+      garmentsOff: ["garment-bra"],
+    });
+    // The state's expression is untouched by the switch.
+    expect(stage.getState().expression.key).toBe(expressionBefore);
+  });
+
+  it("rejects a malformed setGarments action with a warning and leaves the adapter alone", async () => {
+    const loader = new FakeModelLoader();
+    const bodyRoot = new FakeNode("BodyRoot");
+    const garmentRoot = new FakeNode("GarmentRoot");
+    loader.add("/api/avatar/assets/body-1-model", { root: bodyRoot });
+    loader.add("/api/avatar/assets/garment-top-model", { root: garmentRoot });
+    stage = await createStage({
+      manifest: bodyDocument({
+        body: bodyLook(),
+        garments: [garmentLook({ id: "garment-top" })],
+      }) as never,
+      transitionMs: 300,
+      now: () => 0,
+      adapterOptions: { loadModel: loader.load, createViewport: () => null, log: () => {} },
+    });
+    stage.dispatch({
+      type: "setGarments",
+      payload: { appearance_id: "", garments: [], garments_off: [] },
+    });
+    stage.tick(0);
+    expect(
+      stage.getState().warnings.some((warning) => warning.code === "unhandled_event"),
+    ).toBe(true);
+    expect((stage.adapter as VrmAdapter).getDiagnostics()).toMatchObject({
+      garmentsOn: ["garment-top"],
+      garmentsOff: [],
+    });
+  });
+
+  it("routes setGarments on the appearance bridge channel", () => {
+    expect(
+      channelOf({
+        v: 1,
+        type: "stage/event",
+        event: {
+          type: "setGarments",
+          payload: { appearance_id: "appearance-1", garments: [], garments_off: [] },
+        },
+      }),
+    ).toBe(BRIDGE_CHANNEL.APPEARANCE);
   });
 
   it("mounts a legacy resolved vrm look through the stage", async () => {

@@ -106,6 +106,19 @@ describe("document type guards", () => {
     expect(isAppearanceDocument(formB({ garments: [] }))).toBe(true);
   });
 
+  it("reads garments_off and defaults it to an empty list", () => {
+    const doc = parsed(formB({ garments: [], garments_off: [GARMENT_LOOK] }));
+    expect(doc.garments).toEqual([]);
+    expect(doc.garments_off).toEqual([GARMENT_LOOK]);
+    expect(parsed(formB()).garments_off).toEqual([]);
+    expect(parseAppearanceDocument(formB({ look: null, garments_off: [GARMENT_LOOK] }))).not.toBeNull();
+  });
+
+  it("rejects a malformed garments_off", () => {
+    expect(parseAppearanceDocument(formB({ garments_off: "nope" }))).toBeNull();
+    expect(parseAppearanceDocument(formB({ garments_off: [{ name: "no ids" }] }))).toBeNull();
+  });
+
   it("accepts a JSON-string document and fills optional defaults", () => {
     const doc = parseAppearanceDocument(
       JSON.stringify({ appearance_id: "app-9", look: RIVE_LOOK }),

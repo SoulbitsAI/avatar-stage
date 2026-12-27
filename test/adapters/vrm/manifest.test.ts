@@ -245,6 +245,23 @@ describe("parseVrmAppearance", () => {
     expect(parsed?.garments[0]?.source?.format).toBe("glb");
   });
 
+  it("parses garments_off and the appearance id in form B", () => {
+    const parsed = parseVrmAppearance(
+      bodyDocument({
+        appearanceId: "appearance-7",
+        body: bodyLook(),
+        garments: [garmentLook({ id: "garment-top" })],
+        garmentsOff: [garmentLook({ id: "garment-bottom" })],
+      }),
+    );
+    expect(parsed?.appearanceId).toBe("appearance-7");
+    expect(parsed?.garments.map((garment) => garment.libraryItemId)).toEqual(["garment-top"]);
+    expect(parsed?.garmentsOff.map((garment) => garment.libraryItemId)).toEqual([
+      "garment-bottom",
+    ]);
+    expect(parsed?.garmentsOff[0]?.source?.format).toBe("glb");
+  });
+
   it("parses a legacy single look (form R, or form S when it carries a state)", () => {
     const look = resolvedLook({ id: "look-legacy", manifest: {} });
     const r = parseVrmAppearance(look);

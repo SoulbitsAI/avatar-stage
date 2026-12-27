@@ -79,6 +79,10 @@ export const STAGE_LOCAL_EVENT_TYPE = {
   HOST_PLAYBACK: "host/playback",
   /** Stage-local view selection: named preset / explicit geometry / gesture (0.2.0). */
   VIEW_CHANGE: "view_change",
+  /** Host garment switch on the mounted form B outfit, without a remount (0.5.0). */
+  SET_GARMENTS: "setGarments",
+  /** Host blink switch: enables or disables the stage blink scheduler (0.6.0). */
+  SET_BLINK: "setBlink",
 } as const;
 
 export type StageLocalEventType =
@@ -431,6 +435,46 @@ export interface ViewChangeEvent extends StageEventBase {
   payload?: ViewChangePayload;
 }
 
+/**
+ * The host garment switch action (0.5.0): which garments of the mounted form B
+ * outfit are on and which are off, by library item id, for one appearance.
+ *
+ * The stage validates it, warns on a malformed action, and hands it to the
+ * mounted adapter without remounting anything. Forms R and S ignore it. An
+ * `appearance_id` that is not the mounted appearance is ignored with a warning
+ * (the host re-seeds in that case); ids that belong to no loaded garment are
+ * ignored with a warning.
+ */
+export interface SetGarmentsPayload {
+  /** Appearance binding id the switch targets. */
+  appearance_id: string;
+  /** Library item ids of the garments that are on. */
+  garments: string[];
+  /** Library item ids of the garments that are off. */
+  garments_off: string[];
+}
+
+/** `setGarments` (host, stage-local): switch garments without a remount. */
+export interface SetGarmentsEvent extends StageEventBase {
+  type: "setGarments";
+  payload: SetGarmentsPayload;
+}
+
+/**
+ * The host blink switch (0.6.0): `{ enabled: boolean }`, default enabled.
+ * Disabled stops the blink scheduler at once and leaves the face as it is;
+ * expression, visemes, stance and idle are untouched; no remount.
+ */
+export interface SetBlinkPayload {
+  enabled: boolean;
+}
+
+/** `setBlink` (host, stage-local): turn the stage blink scheduler on or off. */
+export interface SetBlinkEvent extends StageEventBase {
+  type: "setBlink";
+  payload: SetBlinkPayload;
+}
+
 /** Every event the stage reducer consumes or the stage emits toward the engine. */
 export type StageEvent =
   | AiExpressionUpdateEvent
@@ -446,7 +490,9 @@ export type StageEvent =
   | SnapshotEvent
   | HostVisemeEvent
   | HostPlaybackEvent
-  | ViewChangeEvent;
+  | ViewChangeEvent
+  | SetGarmentsEvent
+  | SetBlinkEvent;
 
 export type StageEventType = StageEvent["type"];
 
@@ -470,7 +516,53 @@ export const STAGE_EVENT_TYPES: readonly StageEventType[] = [
   STAGE_LOCAL_EVENT_TYPE.HOST_VISEME,
   STAGE_LOCAL_EVENT_TYPE.HOST_PLAYBACK,
   STAGE_LOCAL_EVENT_TYPE.VIEW_CHANGE,
+  STAGE_LOCAL_EVENT_TYPE.SET_GARMENTS,
+  STAGE_LOCAL_EVENT_TYPE.SET_BLINK,
 ];
+
+/** Validate a `setBlink` action payload: `{ enabled: boolean }`, else `null`. */
+export function parseSetBlinkPayload(value: unknown): SetBlinkPayload | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const record = value as { enabled?: unknown };
+  if (typeof record.enabled !== "boolean") return null;
+  return { enabled: record.enabled };
+}
+
+/**
+ * Validate and normalize a `setGarments` action payload. Returns `null` when
+ * the value is not an object, `appearance_id` is not a non-empty string, or
+ * `garments` / `garments_off` is not an array of strings; empty arrays are
+ * allowed. Ids are trimmed, empty ids skipped and duplicates collapsed while
+ * keeping order.
+ */
+export function parseSetGarmentsPayload(value: unknown): SetGarmentsPayload | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const record = value as { appearance_id?: unknown; garments?: unknown; garments_off?: unknown };
+  if (typeof record.appearance_id !== "string" || record.appearance_id.trim() === "") return null;
+  const readIds = (raw: unknown): string[] | null => {
+    if (raw === undefined) return [];
+    if (!Array.isArray(raw)) return null;
+    const ids: string[] = [];
+    const seen = new Set<string>();
+    for (const item of raw) {
+      if (typeof item !== "string") return null;
+      const id = item.trim();
+      if (id === "" || seen.has(id)) continue;
+      seen.add(id);
+      ids.push(id);
+    }
+    return ids;
+  };
+  const garments = readIds(record.garments);
+  if (garments === null) return null;
+  const garmentsOff = readIds(record.garments_off);
+  if (garmentsOff === null) return null;
+  return {
+    appearance_id: record.appearance_id.trim(),
+    garments,
+    garments_off: garmentsOff,
+  };
+}
 
 /** Narrowing helper: is this string one of the stage's event types? */
 export function isStageEventType(value: unknown): value is StageEventType {

@@ -456,6 +456,50 @@ wiring is pending.
 
 ## Version history
 
+- **0.6.0** — One blink scheduler for Rive and VRM (phase 13-2): `BlinkScheduler`
+  (`src/blink.ts`, exported with its constants `BLINK_CLOSE_MS` 80,
+  `BLINK_HOLD_MS` 70, `BLINK_OPEN_MS` 170, `BLINK_DURATION_MS` 320,
+  `BLINK_FIRST_MIN_MS` 1500 / `BLINK_FIRST_MAX_MS` 4000,
+  `BLINK_INTERVAL_MIN_MS` 2500 / `BLINK_INTERVAL_MAX_MS` 6000,
+  `BLINK_DOUBLE_PROBABILITY` 0.12, `BLINK_DOUBLE_GAP_MIN_MS` 280 /
+  `BLINK_DOUBLE_GAP_MAX_MS` 420) schedules the first blink 1.5–4 s after start,
+  then 2.5–6 s intervals with a 0.12 chance of a double blink 280–420 ms after
+  the first; `update(dtMs, {paused?, hidden?})` returns `{weight, trigger,
+  triggerAt}`, advances nothing and fires nothing while disabled, paused or
+  hidden, and the random source is injectable (`options.random`, default
+  `Math.random`); `setEnabled`, `isEnabled`, `getTimeMs`, `getWeight`. The VRM
+  motion rig uses the scheduler for its blink weight (`motion.random` injects
+  the random source; the old 70/40/110 ms curve and 2–6 s timer are gone) and
+  `VrmMotionRig.setBlinkEnabled`; the Rive adapter fires the manifest
+  `triggers.blink` input (or a trigger input literally named `blink` when
+  undeclared) once per scheduler blink, read via `RiveManifest.blinkTrigger`,
+  and ignores a rig without that trigger; `blinkRandom` injects its random
+  source; both adapters check a hidden document. New host action `setBlink`
+  (`{type: "setBlink", payload: {enabled: boolean}}`, `Stage.setBlink({enabled})`,
+  `SetBlinkPayload` / `SetBlinkEvent` / `parseSetBlinkPayload`, on the
+  `appearance` bridge channel), validated by the reducer (malformed →
+  `unhandled_event`) and dispatched by the stage tick to the mounted adapter's
+  optional `StageAdapter.setBlink` without a remount; disabled stops the
+  scheduler at once and leaves expression, visemes, stance and idle untouched.
+- **0.5.0** — Garment switches without a remount (AvatarBundle phase 8-2): the
+  appearance document now carries `garments_off` (the resolved garment looks
+  that are off, in outfit order; `parseAppearanceDocument` reads it and the VRM
+  form B parser returns it as `garmentsOff` with the document's `appearanceId`).
+  In form B the VRM adapter loads and attaches every garment of the outfit at
+  mount — the `garments` visible, the `garments_off` hidden — so a switch never
+  reloads the body; `applyGarmentHides` recomputes hidden nodes from the on
+  garments' `hides` alone and hides every off garment's own meshes
+  (`setGarmentVisible`), while off garments stay attached and skinned. New host
+  action `setGarments`: event `{ type: "setGarments", payload: { appearance_id,
+  garments: string[], garments_off: string[] } }` (`Stage.setGarments(action)`,
+  `SetGarmentsPayload` / `SetGarmentsEvent` / `parseSetGarmentsPayload`, on the
+  `appearance` bridge channel) validated by the reducer (malformed →
+  `unhandled_event`) and dispatched by the stage tick to the mounted adapter's
+  optional `StageAdapter.setGarments(action)` without a remount. Each loaded
+  garment becomes visible when its library item id is in `garments` and hidden
+  otherwise; unknown ids and an action for another appearance are ignored with
+  an adapter warning; forms R and S ignore the action; expression, visemes,
+  blink and idle are untouched. Diagnostics gain `garmentsOn` / `garmentsOff`.
 - **0.4.0** — VRM motion rig (phase 7-1, first slice): `VrmMotionRig`
   (`adapters/vrm/motion.ts`, exported from the VRM entry) with `VRM_REST_POSE`
   (relaxed standing rest pose on the normalized bones: upper arms ±66° about Z,

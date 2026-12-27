@@ -18,6 +18,7 @@
  */
 
 import type { AppearanceDocument } from "./document.js";
+import type { SetBlinkPayload, SetGarmentsPayload } from "./events.js";
 import type { AvatarStageState } from "./reducer.js";
 import type { Viseme } from "./viseme.js";
 import type {
@@ -176,6 +177,22 @@ export interface StageAdapter {
 
   /** Blend toward `state` over `options.crossfadeMs` (0 = snap). */
   transition(state: AvatarStageState, options: TransitionOptions): void;
+
+  /**
+   * Switch garments of the mounted form B outfit without a remount (0.5.0):
+   * a loaded garment shows or hides at once, a garment not yet loaded is
+   * loaded and attached, and hidden body nodes follow the garments that are on.
+   * Adapters without garment switches (an outfit without garments, forms R/S)
+   * ignore it.
+   */
+  setGarments?(action: SetGarmentsPayload): void;
+
+  /**
+   * Turn the adapter's blink scheduler on or off (0.6.0): `{ enabled: boolean }`,
+   * default enabled. Disabled stops it at once and leaves the face as it is;
+   * expression, visemes, stance and idle are untouched.
+   */
+  setBlink?(action: SetBlinkPayload): void;
 
   /**
    * Apply the view transform (0.2.0): a named manifest view (`"face"`,

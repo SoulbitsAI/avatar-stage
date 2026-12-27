@@ -217,8 +217,10 @@ describe("VRM idle motion layer", () => {
 });
 
 describe("VRM blink", () => {
-  it("schedules the first blink 2 to 6 s out, reaches 1, and returns to 0", () => {
-    const random = vi.fn(() => 0);
+  it("schedules the first blink 1.5 to 4 s out, reaches 1, and returns to 0", () => {
+    let call = 0;
+    // First delay 0 -> 1500 ms; no double blink; interval 0.5.
+    const random = vi.fn(() => (call++ === 0 ? 0 : 0.5));
     const { rig, manager } = motionRig({
       expressions: VRM1_STANDARD_EXPRESSIONS,
       random,
@@ -228,19 +230,19 @@ describe("VRM blink", () => {
 
     let firstPositiveAt: number | null = null;
     let maxWeight = 0;
-    for (let step = 0; step < 60; step += 1) {
+    for (let step = 0; step < 20; step += 1) {
       rig.update(100);
       const weight = manager.value("blink");
       if (firstPositiveAt === null && weight > 0) firstPositiveAt = rig.getElapsedSeconds();
       if (weight > maxWeight) maxWeight = weight;
     }
     expect(firstPositiveAt).not.toBeNull();
-    // random 0 schedules at 2 s.
-    expect(firstPositiveAt!).toBeGreaterThanOrEqual(2);
-    expect(firstPositiveAt!).toBeLessThanOrEqual(6);
-    expect(firstPositiveAt!).toBeLessThan(2.5);
+    // random 0 schedules the first blink at 1.5 s.
+    expect(firstPositiveAt!).toBeGreaterThanOrEqual(1.5);
+    expect(firstPositiveAt!).toBeLessThanOrEqual(4);
+    expect(firstPositiveAt!).toBeLessThan(1.7);
     expect(maxWeight).toBe(1);
-    // After the 180 ms close/hold/open cycle the weight is back at 0.
+    // After the 320 ms close/hold/open curve the weight is back at 0.
     const weights = manager.writesFor("blink");
     expect(weights.at(-1)).toBe(0);
   });
@@ -250,10 +252,41 @@ describe("VRM blink", () => {
       expressions: VRM1_STANDARD_EXPRESSIONS,
       random: () => 0.5,
     });
-    // 0.5 schedules the first blink at 4 s.
-    for (let step = 0; step < 30; step += 1) rig.update(100);
+    // 0.5 schedules the first blink at 1.5 + 0.5 * 2.5 = 2.75 s.
+    for (let step = 0; step < 27; step += 1) rig.update(100);
     expect(manager.writesFor("blink").every((weight) => weight === 0)).toBe(true);
-    for (let step = 0; step < 30; step += 1) rig.update(100);
+    for (let step = 0; step < 10; step += 1) rig.update(100);
+    expect(Math.max(...manager.writesFor("blink"))).toBe(1);
+  });
+
+  it("uses the shared 80/70/170 ms curve and stops when disabled", () => {
+    let call = 0;
+    const { rig, manager } = motionRig({
+      expressions: VRM1_STANDARD_EXPRESSIONS,
+      // First delay 0 (1.5 s); no double blink; 6 s intervals.
+      random: () => (call++ === 0 ? 0 : 1),
+    });
+    rig.update(1500);
+    expect(manager.value("blink")).toBe(0);
+    rig.update(40);
+    expect(manager.value("blink")).toBeCloseTo(0.5, 9);
+    rig.update(40); // elapsed 80: closed
+    expect(manager.value("blink")).toBe(1);
+    rig.update(70); // elapsed 150: hold complete
+    expect(manager.value("blink")).toBe(1);
+    rig.update(85); // elapsed 235: opening, 85 ms into 170
+    expect(manager.value("blink")).toBeCloseTo(0.5, 9);
+    rig.update(85); // elapsed 320: open
+    expect(manager.value("blink")).toBe(0);
+
+    manager.clearWrites();
+    rig.setBlinkEnabled(false);
+    for (let step = 0; step < 100; step += 1) rig.update(100);
+    expect(manager.writesFor("blink").every((weight) => weight === 0)).toBe(true);
+    expect(rig.getBlinkWeight()).toBe(0);
+
+    rig.setBlinkEnabled(true);
+    for (let step = 0; step < 100; step += 1) rig.update(100);
     expect(Math.max(...manager.writesFor("blink"))).toBe(1);
   });
 

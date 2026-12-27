@@ -62,6 +62,8 @@ import {
   type StageMountTarget,
   type TransitionOptions,
 } from "../../adapter.js";
+import { BlinkScheduler } from "../../blink.js";
+import { parseSetBlinkPayload, type SetBlinkPayload } from "../../events.js";
 import type { AvatarStageState } from "../../reducer.js";
 import type { Viseme } from "../../viseme.js";
 import {
@@ -169,6 +171,8 @@ export interface RiveAdapterOptions {
   alignment?: string;
   /** Debug sink. Defaults to `console.debug` when available, else silence. */
   log?: RiveLog;
+  /** Uniform random source in `[0, 1]` for the blink scheduler (default `Math.random`). */
+  blinkRandom?: () => number;
 }
 
 /** Adapter lifecycle status reported by `getDiagnostics()`. */
@@ -282,6 +286,8 @@ function readRiveOptions(raw: Record<string, unknown> | undefined): RiveAdapterO
   }
   const log = raw.log;
   if (typeof log === "function") options.log = log as RiveLog;
+  const blinkRandom = raw.blinkRandom;
+  if (typeof blinkRandom === "function") options.blinkRandom = blinkRandom as () => number;
   return options;
 }
 
@@ -297,6 +303,7 @@ export class RiveAdapter implements StageAdapter {
   private readonly fitName: string;
   private readonly alignmentName: string;
   private readonly transitionMs: number;
+  private readonly blinkScheduler: BlinkScheduler;
 
   private manifest: RiveManifest | null = null;
   private runtime: RiveRuntimeLike | null = null;
@@ -358,6 +365,7 @@ export class RiveAdapter implements StageAdapter {
     this.devicePixelRatio = options.devicePixelRatio ?? 1;
     this.fitName = options.fit ?? "contain";
     this.alignmentName = options.alignment ?? "center";
+    this.blinkScheduler = new BlinkScheduler({ random: options.blinkRandom });
   }
 
   // -------------------------------------------------------------------------
@@ -382,9 +390,22 @@ export class RiveAdapter implements StageAdapter {
     this.state = state;
     this.applyStateInputs(state);
     this.fireActivityTriggers(state);
+    this.advanceBlink(dtMs);
     this.advanceView(dtMs);
     if (!this.session) return;
     this.renderFrame(Math.max(0, dtMs) / 1000);
+  }
+
+  /**
+   * Blink switch (0.6.0): turns the shared blink scheduler on or off. Off stops
+   * the scheduler at once and leaves the face as it is; expression, visemes,
+   * stance and idle are untouched.
+   */
+  setBlink(action: SetBlinkPayload): void {
+    if (this.destroyed) return;
+    const parsed = parseSetBlinkPayload(action);
+    if (!parsed) return;
+    this.blinkScheduler.setEnabled(parsed.enabled);
   }
 
   /**
@@ -1053,6 +1074,35 @@ export class RiveAdapter implements StageAdapter {
     this.lastSpeaking = state.speaking.active;
     this.lastListening = state.listening;
     this.lastThinking = state.thinking;
+  }
+
+  /**
+   * The rig's blink trigger input (0.6.0): `triggers.blink` when the manifest
+   * declares one, else a trigger input literally named `blink` on the mounted
+   * state machine. A rig without that trigger returns null and gets nothing
+   * from the stage scheduler.
+   */
+  private blinkTriggerInput(): RiveInputLike | null {
+    const session = this.session;
+    if (!session) return null;
+    const declared = this.manifest?.blinkTrigger ?? null;
+    const name = declared !== null && declared.trim() !== "" ? declared : "blink";
+    const input = session.inputs.get(name);
+    if (!input) return null;
+    return this.inputKind(input) === "trigger" ? input : null;
+  }
+
+  /** Advance the shared blink scheduler and fire the rig trigger on each blink. */
+  private advanceBlink(dtMs: number): void {
+    if (this.destroyed) return;
+    const input = this.blinkTriggerInput();
+    if (!input) return;
+    const doc = this.documentRef as
+      | (Document & { visibilityState?: string })
+      | null;
+    const hidden = doc?.hidden === true || doc?.visibilityState === "hidden";
+    const tick = this.blinkScheduler.update(dtMs, { hidden });
+    if (tick.trigger && fireTriggerInput(input)) this.triggerFires += 1;
   }
 
   // -------------------------------------------------------------------------

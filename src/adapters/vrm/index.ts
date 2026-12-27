@@ -32,6 +32,7 @@ export {
   compareArmatures,
   detachGarment,
   findSkeleton,
+  setGarmentVisible,
   walkNodes,
   type ArmatureComparison,
   type GarmentAttachResult,

@@ -222,6 +222,17 @@ export function applyHides(roots: readonly VrmNodeLike[], hides: Iterable<string
   return { hidden, missing };
 }
 
+/**
+ * Show or hide a whole garment subtree. Off garments stay attached to the body
+ * skeleton but every node in their subtree is hidden; turning a garment back on
+ * re-evaluates visibility through `applyHides`.
+ */
+export function setGarmentVisible(garmentRoot: VrmNodeLike, visible: boolean): void {
+  walkNodes(garmentRoot, (node) => {
+    node.visible = visible;
+  });
+}
+
 function uniqueNames(names: Iterable<string>): string[] {
   const seen = new Set<string>();
   const list: string[] = [];

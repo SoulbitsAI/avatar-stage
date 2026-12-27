@@ -141,6 +141,21 @@ describe("rive manifest parsing", () => {
     });
   });
 
+  it("reads the blink trigger input and warns on a malformed one (0.6.0)", () => {
+    const withBlink = parsed({
+      mappings: { neutral: "expr_neutral" },
+      triggers: { speaking: "on_speak", blink: "on_blink" },
+    });
+    expect(withBlink.blinkTrigger).toBe("on_blink");
+    expect(parsed({ mappings: {}, triggers: { speaking: "on_speak" } }).blinkTrigger).toBeNull();
+    expect(
+      parsed({ mappings: {}, triggers: { blink: { input: "  " } } }).blinkTrigger,
+    ).toBeNull();
+    expect(
+      parsed({ mappings: {}, triggers: { blink: { input: "  " } } }).issues.map((i) => i.code),
+    ).toContain("malformed_trigger");
+  });
+
   it("never throws on junk input", () => {
     for (const input of [null, undefined, 42, "nope", [], { manifest: "not json" }]) {
       expect(() => parseRiveManifest(input)).not.toThrow();

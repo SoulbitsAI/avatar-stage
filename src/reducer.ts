@@ -17,6 +17,8 @@
 
 import {
   STAGE_LOCAL_EVENT_TYPE,
+  parseSetBlinkPayload,
+  parseSetGarmentsPayload,
   type AvatarStateSnapshot,
   type CharacterAppearanceSync,
   type CharacterExpressionPayload,
@@ -583,6 +585,29 @@ export function reduce(state: AvatarStageState, event: StageEvent): AvatarStageS
 
     case STAGE_LOCAL_EVENT_TYPE.VIEW_CHANGE:
       return applyViewChange(state, event.payload, at);
+
+    case STAGE_LOCAL_EVENT_TYPE.SET_GARMENTS: {
+      // A garment switch changes which garments are visible on the mounted
+      // form B outfit; the stage hands the validated action to the adapter.
+      // The reducer only validates it (a malformed action warns) and leaves
+      // expression, speaking, listening, thinking and the view untouched.
+      const action = parseSetGarmentsPayload(event.payload);
+      if (!action) {
+        return warn(state, "unhandled_event", "setGarments without a valid payload", at);
+      }
+      return { ...state, lastEventAt: at };
+    }
+
+    case STAGE_LOCAL_EVENT_TYPE.SET_BLINK: {
+      // The blink switch only toggles the adapters' blink scheduler; the
+      // reducer validates it and leaves expression, speaking, listening,
+      // thinking, the view and the appearance untouched.
+      const action = parseSetBlinkPayload(event.payload);
+      if (!action) {
+        return warn(state, "unhandled_event", "setBlink without a valid payload", at);
+      }
+      return { ...state, lastEventAt: at };
+    }
 
     default: {
       // Exhaustiveness: a new StageEvent member must be handled above.
