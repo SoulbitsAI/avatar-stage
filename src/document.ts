@@ -35,6 +35,7 @@
  */
 
 import type { AppearanceAsset, AppearanceManifest } from "./adapter.js";
+import type { TextureQuality } from "./texture.js";
 
 /**
  * One resolved look document — the engine's `avatarManifestDTO`
@@ -94,6 +95,18 @@ export interface AppearanceDocument {
   garments_off: ResolvedLook[];
   /** The outfit's state in form S; null means the adapter's default state. */
   state: string | null;
+  /**
+   * Texture quality for 3D (VRM) models (0.8.0): `"auto"` (default when
+   * omitted), `"high"`, `"medium"` or `"low"`. Read at mount before textures
+   * decode; changing it is a re-seed by the host. An unknown value falls back
+   * to `"auto"` with a warning.
+   */
+  textureQuality?: TextureQuality;
+  /**
+   * Optional texture memory budget in bytes (0.8.0), replacing the device
+   * budget. Meant for tests and the emulator (README); ignored when invalid.
+   */
+  textureBudgetBytes?: number;
   /** Forward compatibility for fields a newer engine adds. */
   [key: string]: unknown;
 }

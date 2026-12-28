@@ -294,8 +294,14 @@ kept. Malformed entries are skipped with a `malformed_view` manifest warning.
 - **Sheet**: explicitly **unsupported** (`{ ok: false, code: "unsupported",
   reason }`) — its surfaces are DOM `<img>/<video>` layers with
   `object-fit: cover`; there is no artboard coordinate space to anchor a view.
-- A future VRM/3D adapter implements the same `setView` (camera/framing) and
-  can use the shared `viewFrameForAlign`-style contract.
+- **VRM** (0.9.0, D295): answers named `face` / `body` and manifest geometry
+  presets as a 3D camera framing instead of an artboard transform; `face`
+  frames head and shoulders (head ~60 % of the view in the upper part, centred,
+  using the humanoid head bone when present), `body` / clear keeps the
+  whole-model 10 %-margin framing, other valid geometry presets frame from
+  their `center`/`scale`, and unknown/malformed views hold with a one-time
+  warning. The adapter keeps the chosen view across garment switches and
+  stance changes without a remount.
 
 **State + event** — `state.view` carries `current` (eased) and `target`.
 Stage-local event `view_change`:
@@ -456,6 +462,477 @@ wiring is pending.
 
 ## Version history
 
+- **0.10.0** — Anime tuning round D297: cast shadows from the key light (step
+  1), measured shadow looks (step 2), the proposal picture (step 3) and the
+  owner's pick of proposal B for Anime's defaults (D300).
+  `RenderSettings` gains one shared field, optional like the others
+  (an absent field keeps the style's default, so Soft and Toon keep their
+  looks):
+
+  | Field | Type and range | Default |
+  | --- | --- | --- |
+  | `light.shadows` | `"off"` \| `"soft"` \| `"strong"` | style built-in: `"off"` for Soft and Toon, `"strong"` for Anime (D300) |
+
+  The core exports `RenderShadowMode`, `RENDER_SHADOW_MODES`,
+  `RENDER_SHADOW_STRENGTHS` (`{ off: 0, soft: 0.6, strong: 1 }`) and
+  `RENDER_SHADOW_RADIUS` (2). Validation reports `light.shadows` for wrong types
+  or values and drops only that field (`invalid_render` / `malformed_render`);
+  resolution/merge behave like the other light fields. `light.shadows` is
+  style-dependent through `RENDER_STYLE_DEFAULTS`; it is `"off"` for Soft and
+  Toon and `"strong"` for Anime's D300 defaults.
+
+  **Implementation (VRM viewport).** The key `DirectionalLight` gets a
+  1024×1024 shadow map (`VRM_SHADOW_MAP_SIZE`) with one fixed filter
+  (`PCFShadowMap` plus `shadow.radius = RENDER_SHADOW_RADIUS = 2`; three r188
+  removed `PCFSoftShadowMap`, which warns and falls back to PCF anyway) and
+  strength through `shadow.intensity = RENDER_SHADOW_STRENGTHS[mode]`.
+  `shadow.bias = VRM_SHADOW_BIAS = -0.0005` and
+  `shadow.normalBias = VRM_SHADOW_NORMAL_BIAS = 0.02` were tuned on the
+  candidate's face with no acne. The orthographic shadow camera is fitted to
+  the attached root's bounds by the exported pure helper
+  `fitDirectionalShadowCamera(lightPosition, bounds)` (also exported:
+  `DirectionalShadowCameraFit`, `VRM_SHADOW_MAP_SIZE`, `VRM_SHADOW_BIAS`,
+  `VRM_SHADOW_NORMAL_BIAS`): it keeps the light aimed at the origin, measures
+  the box half-diagonal plus its centre's offset from the light axis, sets the
+  ortho square radius to `(half + offset) × 1.05` (min 0.25) and near/far to the
+  light-to-box distance ± half-diagonal ± 0.5, and updates the projection; with
+  no usable bounds it falls back to ±1.5 / near 0.1 / far 10. It refits when
+  the properties change or a root attaches, so the frustum follows the light
+  height/direction and the model bounds. `light.castShadow` and the renderer's
+  `shadowMap.enabled` are true only while the mode is not `"off"` (the mode
+  stays configured with intensity 0 when off), so the default costs no shadow
+  pass.
+
+  **Casters and receivers.** Every surface mesh is flagged
+  `receiveShadow = true` and `castShadow = (kind !== "eyes")` in every style:
+  hair, body, face and garments cast; body, garments and face receive; eyes
+  (eye whites, lashes, brows, eyelines, nose line) never cast but still sit in
+  the receiving body. The original flags are restored on clear/dispose.
+  Outlines neither cast nor receive (`castShadow = false`,
+  `receiveShadow = false`): the stage's Toon outline already sets them, and the
+  Anime native MToon outline — previously a second material in the mesh's
+  material array, which would have drawn front-face depth in the shadow pass —
+  is now split onto a child overlay mesh built by the exported
+  `createHullMesh` helper (shared geometry, skeleton, bind matrix and morph
+  targets, `userData.__vrmOutline = true`). The child is removed and its
+  material disposed on clear; Toon still owns its own outline instead of the
+  file's. three-vrm 3.7.0's `MToonMaterial` fragment shader consumes the same
+  three shadow chunks and honours `mesh.receiveShadow`
+  (`#include <lights_fragment_begin>` / `getShadow`), verified by the mesh
+  flags tests and the proof render; no material-level shadow flag is needed.
+
+  **Alpha cut-outs.** Hair cards and other alpha-cut-out meshes keep `map` and
+  `alphaTest` on both the Toon-built `MToonMaterial` and the Anime cloned
+  material. three r188's shadow map (`WebGLShadowMap.getDepthMaterial`) already
+  clones the depth material with `material.map` and `material.alphaTest` (and
+  `alphaMap`) when present, so the depth pass cuts the hair cards out; no
+  custom `customDepthMaterial` is installed. A test covers map + alphaTest
+  preservation and casting on both styles.
+
+  **Anime shading fix found while adding shadows.** In 0.9.0
+  `patchAnimeMToon`'s direct density mix endpoints were swapped
+  (`mix(shade, diffuse, density)`), which made direct shading always lit at
+  density 1 and hid cast shadows. The mix is now
+  `mix( mix( material.diffuseColor, material.shadeColor, uShadingDensity ), material.diffuseColor, shading )`,
+  restoring the authored direct toon shade at density 1 and letting the shadow
+  map darken direct light; the density-0 lit endpoint and the ambient route are
+  unchanged. This changes Anime's direct shading from the 0.9.0 preview to the
+  intended authored shade (no field/API change).
+
+  **Proof (2026-12-28).** New scratch page
+  `avatar-assets/.current_work/render-20261228/cast-shadows.html` and capture
+  script `capture-cast-shadows.mjs` (existing tuning sheets untouched) load the
+  candidate body and garments through the built VRM adapter and render 12 cells
+  for the Anime style — face and upper-body views, key light height 40 and 60,
+  `light.shadows` off / soft / strong — composed with the game card at the left
+  into `avatar-assets/.current_work/render-20261228/anime-tune/cast-shadows.png`
+  (2894×1372). Inspected at full resolution with 4× difference images: no face
+  acne or detached shadows; soft shadows fall under the bangs, chin/neck,
+  collar and along the body, the earring is shadowed by hair, and the earring's
+  changing brightness is shadowing (not an outline artifact).
+
+  **Cost (rough, software renderer).** The proof page counts WebGL draw calls
+  and triangles by wrapping `drawArrays`/`drawElements` and benchmarks
+  `adapter.update + gl.finish` over 20 runs in headless Edge with SwiftShader
+  at light height 40. Turning shadows on adds one shadow pass: +33 draw calls
+  and roughly +70k–83k triangles per frame. Face view: 60 calls / 123,690 tris
+  (off) → 93 / 194,348 (soft or strong), average 5.5 ms → ~5.4 ms. Body view:
+  68 / 136,620 → 101 / 207,278, average 5.48 ms → 6.24 ms (soft) / 6.33 ms
+  (strong). Upper body: 64 / 129,796 → 97 / 200,454, average 3.17 ms → 5.33 ms
+  / 5.76 ms. Software timings are short and noisy; expect a much smaller GPU
+  cost on device, which was not measured.
+
+  **Measured shadow looks (D297 step 2).** The 0.9.0 by-eye `toony`/`shift`
+  table is replaced by values measured from the game's 256-pixel half-Lambert
+  ramps (`u = dot × 0.5 + 0.5`: 0 is the shade end, 1 the lit end). Each look
+  is a smoothstep edge over a span around its 50 % boundary; a smoothstep's
+  10-90 % width is 0.61 of its span, so `span = clamp(measuredWidth / 0.61,
+  0.01, 1)`. `RENDER_SHADOW_TYPES` now has ten values (the seven built-in
+  looks and the three variants of one shadow ramp: the same boundary in the
+  middle with a short, a medium and a long soft edge), and
+  `RenderShadowTypeRule` carries `boundary`, `width`, `span` and optional
+  `noShadow` / `reachScale`:
+
+  | `shading.type` | Boundary (50 %) | Measured 10-90 % width | Span | Look |
+  | --- | ---: | ---: | ---: | --- |
+  | `perfectSmooth` | 0.505 | 0.625 | 1.000 | gentle S over the whole axis (clamped at 1) |
+  | `deepSharp` | 0.500 | 0.004 | 0.010 | hard step (clamped at 0.01) |
+  | `deepSmooth` | 0.380 | 0.534 | 0.875 | smooth S, boundary early (shadow persists past 0.5) |
+  | `boundary` | 0.500 | 0.012* | 0.020* | *approximation: the game's ramp has a mid plateau and a black line inside it; one edge cannot draw both, so this keeps the 15-2 crisp band at 0.5 with the material reach halved (`reachScale` 0.5) |
+  | `slightSmooth` | 0.253 | 0.264 | 0.433 | smooth, early boundary |
+  | `slightSharp` | 0.210 | 0.020 | 0.033 | near-step, early boundary |
+  | `none` | 0.500 | 0 | 0.010 | lit only (`noShadow`, density forced to 0) |
+  | `deepSmooth1` | 0.500 | 0.104 | 0.170 | the short soft edge of the same ramp (straight; smoothstep of this width is our match) |
+  | `deepSmooth2` | 0.501 | 0.170 | 0.279 | the medium soft edge of the same ramp (smooth S) |
+  | `deepSmooth3` | 0.502 | 0.432 | 0.708 | the long soft edge of the same ramp, the owner's favourite: broad sigmoid over nearly the whole axis, steeper in the middle with long tails; a smoothstep of the same width is our match |
+
+  In Anime the cloned material's shader replaces MToon's `linearstep` in
+  `getShading` with `smoothstep(uShadowBoundary - 0.5 * uShadowSpan,
+  uShadowBoundary + 0.5 * uShadowSpan, shading * 0.5 + 0.5)` on the cloned
+  material only; `uShadowBoundary` is the rule's `boundary` and `uShadowSpan`
+  its `span` (the uniforms are added to the clone, the loaded material is
+  untouched). The type sets the boundary and softness for every material.
+  The material's authored `shadingShiftFactor` and `shading.reach` still shift
+  its boundary as the game does: `shadingShiftFactor = authoredShift × reach ×
+  (reachScale ?? 1)`, and MToon's half-Lambert `u` converts that shift to
+  `boundary - shadingShift / 2`. `boundary` keeps its 0.5 approximation and
+  halves the shift; `none` forces density 0. Validation accepts all ten values
+  (and drops unknown ones as before). No game ramp texture is shipped — only
+  these measured numbers.
+
+  **Step 2 proof (2026-12-28).** New scratch page
+  `avatar-assets/.current_work/render-20261228/anime-round2-proof.html` and
+  script `capture-anime-round2.mjs` (existing tuning sheets untouched):
+  `anime-tune/shadow-types-measured.png` (3464×1144) shows the face and upper
+  body in all ten types with `light.shadows` off, labels carrying boundary,
+  width and span, and the game card at the left; `anime-tune/anime-shadow-524.png`
+  (1100×963) shows the face close up in `deepSmooth3` beside today's default
+  Anime look (both cast shadows off, height 40). Inspected: the measured edges
+  render cleanly with no face acne or detached shadows.
+
+  **Proposals (D297 step 3; the owner picked B — D300).** `anime-tune/proposals.png`
+  (1884×1412; script and page above) shows the game card, today's Anime
+  defaults and three proposals, face close up and upper body, with a caption
+  each: **A** — `outline.width` 0.2 (40 % of 0.5, about 0.8 mm) and
+  `tone.mode` `"neutral"`; render confirms finer lines closer to the game's
+  card and a cooler neutral cast, at no extra draw calls or pass. **B** — A
+  plus `light.shadows` `"strong"` (chosen over `"soft"` after comparing both;
+  the stronger cast shadow reads closer to the game's under-bang and chin
+  shadows) and `shading.type` `"deepSmooth3"`. Fresh 15-run SwiftShader
+  benchmarks: A face 60 calls / 123,690 triangles, 4.01 ms; upper body 64 /
+  129,796, 4.13 ms; body 68 / 136,620, 3.53 ms. B adds the shadow pass (+33
+  draw calls, +70,658 triangles on every view): face 93 calls / 194,348,
+  4.32 ms; upper 97 / 200,454, 4.59 ms; body 101 / 207,278, 4.77 ms. **C** — B
+  with `light.height` 60; same pass and cost as B (face 93 / 194,348, 4.06 ms;
+  upper 97 / 200,454, 4.38 ms); on these views the higher light changes the
+  shading only subtly. All timings are noisy software (SwiftShader) numbers and
+  no device GPU cost was measured. The owner picked B (D300); it is now
+  Anime's built-in default below.
+
+  **Default values per style (D294, D300).** The exact resolved objects from
+  `resolveRenderSettings({ style })`, compared whole by a table test:
+
+  | Field | Soft (`pbr`) | Toon | Anime (D300: proposal B) |
+  | --- | --- | --- | --- |
+  | `outline.width` | `0` | `0.25` | **`0.2`** |
+  | `outline.color` | `"#1f1a2e"` | `"#1f1a2e"` | `"#1f1a2e"` |
+  | `outline.density` | `1` | `1` | `1` |
+  | `outline.colorMode` | `"model"` | `"model"` | `"model"` |
+  | `shading.softness` | `0.3` | `0` | `0.3` |
+  | `shading.depth` | `0.5` | `0.5` | `0.5` |
+  | `shading.tint` | `"#c08a9a"` | `"#c08a9a"` | `"#c08a9a"` |
+  | `shading.rim` | `0.3` | `0.3` | `0.3` |
+  | `shading.type` | `"perfectSmooth"` | `"perfectSmooth"` | **`"deepSmooth3"`** |
+  | `shading.density` | `1` | `1` | `1` |
+  | `shading.reach` | `1` | `1` | `1` |
+  | `shading.colorOverride` | `null` | `null` | `null` |
+  | `light.direction` | `"frontRight"` | `"left"` | `"frontRight"` |
+  | `light.height` | `40` | `40` | `40` (built-in; no override) |
+  | `light.color` | `"#ffffff"` | `"#ffffff"` | `"#ffffff"` |
+  | `light.strength` | `1` | `1` | `1` |
+  | `light.ambient` | `1` | `1` | `1` |
+  | `light.shadows` | `"off"` | `"off"` | **`"strong"`** |
+  | `tone.exposure` | `1` | `1` | `1` |
+  | `tone.mode` | `"none"` | `"none"` | **`"neutral"`** |
+
+  Anime's D300 defaults are proposal B: `outline.width` 0.2, `tone.mode`
+  `"neutral"`, `light.shadows` `"strong"` and `shading.type` `"deepSmooth3"`;
+  `light.height` stays at the built-in 40 and everything else stays as it was
+  for Anime. Soft and Toon are unchanged (Soft still resolves to the exact old
+  look, `DEFAULT_RENDER_SETTINGS`). `outline.width` 0.5 remains the scaling
+  reference that preserves the model's authored outline width; 0.2 scales it
+  to 40 %. The user can change every one of these fields in the app's sheet;
+  those choices override the built-ins per field. The shadow pass that Anime's
+  default turns on costs one extra pass of the avatar, about 33 draw calls
+  (and about 70,658 triangles) more per frame — see the measured frame times
+  above. Proof: `anime-tune/default-after-pick.png` renders Anime with no
+  overrides and beside the same views with B's values written out by hand.
+
+  **Verification.** `npm.cmd run typecheck` clean; `npm.cmd test -- --run`
+  **741 tests in 44 files passing** (740 baseline + the D300 full defaults table
+  test across `render.test.ts`, plus updates in `anime.test.ts` for Anime's new
+  default shadow type and outline width; the suite also covers validation/
+  merge/authored, shadow strengths and radius, shadow-map enable/disable, PCF
+  type, bias/normalBias, intensity, fitted camera and refit on light height
+  change, fit helper math, mesh cast/receive flags and restore, Anime outline
+  child split, map/alphaTest preservation, corrected Anime density mix, the
+  ten measured shadow types with boundary/width/span clamping, and
+  boundary/softness per material with reach shifting each material's
+  boundary); `npm.cmd run build` clean; package/package-lock at 0.10.0; all
+  work uncommitted.
+- **0.9.0** — The Anime style and the shadow/outline controls (phase 15-2):
+  `RenderSettings` gains the following fields; every field remains optional and
+  an absent field keeps its default:
+
+  | Field | Type and range | Default |
+  | --- | --- | --- |
+  | `style` | `"pbr"` \| `"toon"` \| `"anime"` | `"pbr"` |
+  | `shading.type` | `"perfectSmooth"` \| `"deepSharp"` \| `"deepSmooth"` \| `"boundary"` \| `"slightSmooth"` \| `"slightSharp"` \| `"none"` | `"perfectSmooth"` |
+  | `shading.density` | number, 0..1 (1 full shaded texture, 0 no shadow) | `1` |
+  | `shading.reach` | number, 0..2 (multiplier on the model's own shadow reach) | `1` |
+  | `shading.colorOverride` | absent, or `#rrggbb` (replaces the shadow colour) | absent |
+  | `outline.density` | number, 0..1 (outline opacity) | `1` |
+  | `outline.colorMode` | `"model"` (file's line colour; for Toon derived from the part colour) or `"fixed"` (`outline.color`) | `"model"` |
+  | `light.height` | number, 5..85 (key light elevation in degrees above the horizon) | style built-in: `40` for Soft, Toon and Anime |
+
+  The core exports `RenderShadowType`, `RenderOutlineColorMode`,
+  `RENDER_SHADOW_TYPES`, `RENDER_OUTLINE_COLOR_MODES`,
+  `RENDER_SHADOW_TYPE_RULES` and the existing validator/resolver/merge/authored
+  helpers now cover the new fields (invalid new fields are dropped with the
+  same `invalid_render` / `malformed_render` path warnings; `shading.colorOverride`
+  is absent or lowercase `#rrggbb`). `RENDER_OUTLINE_WIDTH_DEFAULTS` is
+  `{ pbr: 0, toon: 0.25, anime: 0.5 }`; `DEFAULT_RENDER_SETTINGS` keeps the
+  Soft look and resolves the new defaults (the resolved
+  `shading.colorOverride` is `null` when absent).
+
+  **Style-dependent defaults (D294, follow-up 2026-12-28):** when the style is
+  `toon` and the host sets nothing, the built-in values are `outline.width`
+  0.25, `shading.softness` 0, `shading.depth` 0.5, `shading.tint` `#c08a9a`,
+  `light.direction` `"left"`, `light.color` `#ffffff` and `light.strength` 1
+  (with `light.ambient` 1). Soft without settings is still exactly the 0.8.0
+  look (`light.direction` `"frontRight"` and every other default unchanged);
+  Anime keeps its own defaults (`outline.width` 0.5, `shading.softness` 0.3,
+  `light.direction` `"frontRight"`; the model's file carries its material
+  values). The core exports `RENDER_STYLE_DEFAULTS` with the style-dependent
+  entries; `RENDER_DEFAULTS` and `DEFAULT_RENDER_SETTINGS` remain the Soft
+  (0.8.0) baseline. A test resolves `{ style: "toon" }` to the table above and
+  proves Soft without settings still equals the old scene.
+
+  **Light elevation (`light.height`, D297 follow-up 2026-12-28):** the key
+  light's elevation above the horizon is an optional number from 5 to 85
+  degrees; absent it uses the style's built-in value, which stays 40 for Soft
+  and Toon (and today's Anime default is also 40). Validation reports
+  `light.height` for wrong types/NaN/out-of-range values and drops only that
+  field, like the other light fields. `lightDirectionPosition(direction,
+  heightDegrees = 40)` keeps `frontRight` at exactly `(1, 2, 2)` at 40 degrees
+  so Soft and Toon do not change, and otherwise places the key on the radius-3
+  hemisphere at the chosen elevation (the Toon fill uses the same elevation on
+  the opposite azimuth). `RENDER_STYLE_DEFAULTS` carries the built-in
+  `light.height` (40 for all three styles today).
+
+  **Face / Body view (D295, follow-up 2026-12-28):** the VRM adapter now
+  answers the core's view selection through `setView`. `view: "face"` frames
+  the head and shoulders: the head occupies about 60 % of the view height,
+  centred horizontally with its centre at 40 % from the top (upper part), and
+  shoulders are visible below. The framing reads the model's `Box3` bounds as
+  Body does and uses the loaded VRM humanoid head bone when present (head
+  height = clamp((top - headY) * 1.15, 0.12H..0.22H), head centre 0.35 of the
+  head height above the bone); without a head bone it assumes the head is the
+  top 15 % of the model. `"body"`, `""` and `null` restore the whole-model
+  framing with 10 % margins above and below. Any other named view declared by
+  the manifest frames from its normalised `center`/`scale` geometry (clamped
+  to the core limits); an unknown name or malformed geometry changes nothing
+  and warns once. The view applies while the avatar is on screen without a
+  remount and is kept across garment switches and stance changes. The head
+  bone is passed to the viewport on each draw (`VrmViewport.render(root, dt,
+  headBone?)`). Hosts send `view_change` with `{ view: "face" }` or
+  `{ view: "body" }` (or clear with `{ view: null }`); the default core names
+  are `body` and `face` plus any `views` names in the manifest.
+
+  **Anime** draws the model's own `MToonMaterial`s as the file carries them
+  (lit/shade textures, per-material shift/toony/rim/outline; the loaded
+  materials are cloned, never mutated). A model that carries no toon material
+  falls back to Toon and warns once per model through the adapter warning sink
+  (`VrmViewport.onWarning` forwards it to the adapter's log/diagnostics). Soft
+  on a file whose materials load as `MToonMaterial` (`VRMC_materials_mtoon`)
+  builds a `MeshStandardMaterial` from the glTF core properties (colour, maps,
+  normal map, emissive, alpha/side/depth), so the Soft look remains the PBR
+  look as in 0.8.0; standard glTF materials stay untouched. Eyes (eyelines,
+  eye whites, iris, brows, nose line) are always lit with no outline and no
+  rim in Toon and Anime; the face has no outline. Without `render` the
+  Soft defaults remain the 0.8.0 look (tested).
+
+  The seven shadow types map onto MToon's `shadingToonyFactor` (edge softness,
+  lower is smoother) and a multiplier on the model's authored
+  `shadingShiftFactor` (shadow reach; higher is a deeper/wider band):
+
+  | `shading.type` | `toony` | `shiftScale` | Look |
+  | --- | --- | --- | --- |
+  | `perfectSmooth` | 0.5 | 1 | smooth edge, neutral band (default) |
+  | `deepSharp` | 0.95 | 1.2 | sharp edge, deeper/wider band |
+  | `deepSmooth` | 0.5 | 1.2 | smooth edge, deeper/wider band |
+  | `boundary` | 0.985 | 0.5 | crisp, thin boundary band |
+  | `slightSmooth` | 0.5 | 0.8 | smooth edge, lighter band |
+  | `slightSharp` | 0.95 | 0.8 | sharp edge, lighter band |
+  | `none` | 0 | 0 | no shadow |
+
+  In Anime the effective shift is `authoredShift * shading.reach *
+  shiftScale`, `toony` comes from the table, `shading.density` blends the
+  direct/ambient shade toward the lit material through an injected MToon
+  uniform (`uShadingDensity`; 1 = authored shade, 0 = exactly lit, applied to
+  direct diffuse and the ambient route so shadow density is visible under the
+  stage's ambient light), `shading.colorOverride` replaces the material's
+  `shadeColorFactor`, and `shading.rim` multiplies the file's authored
+  `parametricRimColorFactor` (0 = off, 1 = full authored rim). Toon keeps its
+  0.7.0 `softness`/`depth`/`tint`/`rim` controls; `shading.colorOverride`
+  overrides `shading.tint` there and the type/density/reach fields are
+  Anime's. `outline.density` sets outline opacity; `outline.colorMode`
+  `"model"` keeps the file's native MToon `outlineColorFactor` in Anime and
+  derives a dark outline from the part colour in Toon, while `"fixed"` sets
+  `outline.color`. In Anime the native MToon outline material generated by
+  three-vrm is cloned and controlled: `outline.width` 0 hides outlines, 0.5
+  (default) preserves the authored width, other values scale it around 0.5;
+  `outline.density` scales its opacity; eyes and the face disable the outline.
+  No stage inverted hull is added on top of native MToon outlines.
+
+  **Garment GLBs (settled with 15-1):** three-vrm 3.7.0's MToon loader is
+  independent of `VRMC_vrm` and applies `VRMC_materials_mtoon` to a plain
+  garment GLB when `VRMLoaderPlugin` is registered on the loader (yielding a
+  `MToonMaterial`, still with no `gltf.userData.vrm`). The stage's
+  `loadVrmModel` now registers `VRMLoaderPlugin` for `.glb` as well as `.vrm`,
+  so garment GLBs can carry standard `VRMC_materials_mtoon` and need no
+  `extras` conversion. The hand-made unit test builds such a GLB in memory and
+  verifies both the no-plugin (`MeshStandardMaterial`) and plugin
+  (`MToonMaterial`) cases.
+
+  **Lash handling:** 15-0's check (recorded 2026-12-28) found the sharded
+  upper lashes are an export fault: `cf_m_eyeline_00_up` and
+  `cf_m_eyeline_kage` share duplicate coincident faces on the same vertices and
+  the VRM export splits the faces between the two primitives; the stage draws
+  the delivered triangles faithfully and no blend/depth/order/offset change
+  restores faces absent from the primitive. 15-2 needs no stage change for this
+  fault (15-1 fixes the export); the existing transparency/depth fields of the
+  file's materials are preserved by all styles.
+
+  **Proof (hand-made model, 2026-12-28):** the scratch page
+  `avatar-assets/.current_work/render-20261228/anime-hand-model.html` and
+  its 23 captures `anime-hand-*.png` (Soft, Toon, Anime default, all
+  seven shadow types, density 0/0.5, reach 0/2, rim 0/1, colour override,
+  outline model/fixed, density 0/0.5, width 0.2/0.9/0, and off) were rendered
+  with headless Edge; the default Anime look, the densities and the native
+  outline controls were inspected. The 15-1 candidate proof is pending the
+  candidate files (not present at completion); the ready scratch page
+  `anime-proof.html` and `capture-anime.mjs` sit beside the hand page
+  under `render-20261228/`. **Follow-up proof (2026-12-28, D294/D295):**
+  `anime-followup-proof.html` and `capture-anime-followup.mjs` (same folder)
+  rendered the then-available candidate body and six garments with headless
+  Edge: `anime-followup-soft-body.png`, `anime-followup-toon-body.png`,
+  `anime-followup-soft-face.png`, `anime-followup-toon-face.png`, plus the
+  side-by-side sheets `anime-followup-soft-vs-toon.png` and
+  `anime-followup-body-vs-face.png`. The Toon pictures resolved through
+  `{ style: "toon" }` alone (width 0.25, softness 0, left light) and visibly
+  sit beside the unchanged Soft look; the Face picture shows the head and
+  shoulders with the head ~60 % of the view in the upper part. See
+  `avatar-feature` plan 15-2.
+- **0.8.0** — Texture quality, the memory budget and the notice (phase 14-5):
+  `document.textureQuality` is optional and defaults to `"auto"`; the named
+  levels cap a texture's longest edge at `high` 2048, `medium` 1024 and `low`
+  512 pixels (aspect ratio preserved; a texture already under the cap is left
+  alone), and an unknown value falls back to `"auto"` with a warning.
+  `document.textureBudgetBytes` optionally replaces the device budget (meant
+  for checks and the emulator; an invalid value warns and falls back). The
+  renderer-free core `src/texture.ts` exports the quality/cap constants, the
+  texture size metadata read from `.vrm`/`.glb` headers before decode (PNG
+  IHDR, JPEG SOF, WebP, GIF; one entry per referenced texture), the estimate
+  `width × height × 4` bytes plus a third for mips, rounded up per texture,
+  the budget formula **128 MiB per GiB of `navigator.deviceMemory`, clamped
+  256..768 MiB, or 384 MiB when the device does not report memory**, and
+  `auto` picks one level for the whole model (body plus every on/off garment):
+  the highest of high/medium/low whose capped estimate fits the budget (if
+  none fits, `low`, leaving the shortage path to the 256 px floor). On the
+  clothes-form VRM (41 textures; original estimate 739,945,158 bytes, two
+  4096² and 23 2048²) the estimates are high 2048 = 605,727,430 bytes, medium
+  1024 = 186,297,030 bytes and low 512 = 56,273,606 bytes, so 2 GiB and 4 GiB
+  pick medium while 8 GiB picks high. The real decode hook is a
+  `GLTFLoader.register` plugin (`AVATAR_STAGE_TEXTURE_CAP`,
+  `createTextureCapPlugin`) whose `loadTexture(index)` runs before
+  `GLTFLoader`'s built-in texture loader in three 0.188: an oversized texture
+  is decoded straight to the capped dimensions with `createImageBitmap` resize
+  options, so the full-size bitmap is never created, while a texture under the
+  cap is delegated unchanged. The default VRM loader pre-scans the model bytes
+  once (the adapter fetches each body/garment file once and passes the buffer
+  to `parseAsync`), registers the plugin with the chosen cap, and collects the
+  decoded texture sizes; custom loaders can supply `inspectModel`. The scratch
+  proof under `avatar-assets/.current_work/render-20261228/` logged every
+  texture name and size on the clothes-form VRM at high/medium/low: 41
+  textures each, largest 2048/1024/512, all within cap; `shrunk` counts were
+  2/25/31 (the 6 textures at 1024² are under the medium cap, not shrunk).
+  When anything was shrunk, the stage emits the host event `texture_quality`
+  through `CreateStageOptions.onEvent` (and `VrmAdapterOptions.onEvent`):
+  `{ type: "texture_quality", payload: { quality, cap, shrunk,
+  estimated_bytes, reason } }`, where `quality` echoes the requested value
+  (`auto` stays `auto`), `cap` is the actual pixel cap, `estimated_bytes` is
+  the capped estimate and `reason` is `"level"`, `"auto"` or `"shortage"`.
+  A load-time or runtime graphics shortage (lost WebGL context or
+  out-of-memory error, classified by `isGraphicsMemoryError`) steps down one
+  level (2048→1024→512→256), disposes and reloads with a new notice carrying
+  `reason: "shortage"`; at the 256 px floor it stops, leaves status `failed`,
+  and reports `VrmAdapterError` code `texture_memory_exhausted` through
+  `onError` (and rejects the load when the shortage happened during load;
+  `StageErrorCode` gains the same code). `VrmViewport` gains the optional
+  `onGraphicsMemoryError(handler)` seam; the default viewport listens for
+  `webglcontextlost`, checks context loss/`OUT_OF_MEMORY`, and forwards the
+  shortage. **The shortage path is proven with fakes only** — a fake context
+  loss and a fake out-of-memory error in the adapter tests — not by inducing a
+  real GPU failure. VRM diagnostics gain `textureQuality`; the core bundle
+  still has no `three` reference. No emulator and no Docker were used.
+- **0.7.0** — Host-controlled render settings, Toon shading, outline and the
+  light rig (phase 14-1): the core exports the `RenderSettings` types,
+  `validateRenderSettings`, `resolveRenderSettings`, `mergeRender(base,
+  overrides)` (deep merge, overrides win, inputs untouched), `authoredRender(document)`
+  (form B `body.manifest.render`, form R/S `look.manifest.render`; ignores
+  `document.render`), `DEFAULT_RENDER_SETTINGS` / `RENDER_DEFAULTS` /
+  `RENDER_OUTLINE_WIDTH_DEFAULTS` and the light-direction helpers; every field
+  is optional, `render` absent / `{}` / `null` means the built-in defaults
+  (`style: "pbr"`, `outline: { width: 0, color: "#1f1a2e" }`, `shading:
+  { softness: 0.3, depth: 0.5, tint: "#c08a9a", rim: 0.3 }`, `light:
+  { direction: "frontRight", color: "#ffffff", strength: 1, ambient: 1 }`,
+  `tone: { exposure: 1, mode: "none" }`; Toon defaults outline width 0.5),
+  ranges are `outline.width`/`shading.softness`/`shading.depth`/`shading.rim`
+  0..1, `light.strength`/`light.ambient` 0..2 and `tone.exposure` 0.5..2,
+  `style` is `pbr|toon`, `light.direction` is
+  `left|frontLeft|front|frontRight|right`, `tone.mode` is `none|neutral|agx|aces`;
+  unknown keys are ignored and a field of the wrong type or out of range is
+  dropped with an `invalid_render` warning while the rest applies. New host
+  action `setRender` (`{ type: "setRender", payload: { render } }`,
+  `Stage.setRender({ render })`, `SetRenderPayload` / `SetRenderEvent` /
+  `parseSetRenderPayload`, on the `appearance` bridge channel; malformed payload
+  → `unhandled_event`), optional `StageAdapter.setRender` applied live by the
+  VRM adapter without a remount (`latest wins`; `null` restores Soft). The VRM
+  manifest parser reads `manifest.render` (invalid fields → `malformed_render`
+  warnings) and `VrmAdapter` reads `document.render` at mount (diagnostics
+  gain `render`). The default VRM viewport reads no render as exactly the 0.6.0
+  scene (`AmbientLight(0xffffff, 1.6)` and `DirectionalLight(0xffffff, 1.4)` at
+  `(1, 2, 2)`, loaded materials untouched, no outline, no tone mapping);
+  `light` drives a key at the five directions (radius 3, 40° elevation,
+  `frontRight` exactly `(1,2,2)`), key intensity `strength × 1.4`, ambient
+  `ambient × 1.6`, a Toon-only opposite fill at 20 % of the key; `tone` maps to
+  renderer `toneMapping`/`toneMappingExposure`. Toon converts every loaded
+  material (garments included) to `@pixiv/three-vrm`'s `MToonMaterial` in
+  `adapters/vrm/render.ts` (colour map, normal map, transparency, side and
+  opacity preserved; ambient routed through the shade colour so `depth`/`tint`
+  shape the shadow; the original material stays on the mesh so Soft restores it
+  exactly). Material kinds come from the Draconia material/node names
+  (`face`, `skin`, `hair`, `eyes`, `cloth`, `other`); eyes/brows/lashes have no
+  outline and a lighter shadow, and the Anime face mesh is excluded from the
+  inverted-hull outline because its geometry produced artifacts around the
+  mouth/eyes. The outline (`adapters/vrm/outline.ts`) is a back-face inverted
+  hull on opaque meshes with constant canvas-pixel width (`outline.width × 5`
+  px, so 0.5 = 2.5 px; `0` draws nothing), colour `outline.color`, skinning and
+  morph influences shared with the source mesh, and a small depth bias so
+  layered cloth silhouettes do not bleed through. Rive and sheet adapters ignore
+  `render` and answer `setRender` without error. Core `dist/index.*` stays
+  renderer-free (no `three` import).
 - **0.6.0** — One blink scheduler for Rive and VRM (phase 13-2): `BlinkScheduler`
   (`src/blink.ts`, exported with its constants `BLINK_CLOSE_MS` 80,
   `BLINK_HOLD_MS` 70, `BLINK_OPEN_MS` 170, `BLINK_DURATION_MS` 320,

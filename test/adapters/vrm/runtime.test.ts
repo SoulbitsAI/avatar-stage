@@ -96,13 +96,17 @@ describe("loadVrmModel (three + three-vrm, mocked)", () => {
     expect(vrmScene.disposed).toEqual(["vrm:geometry", "vrm:material"]);
   });
 
-  it("loads a garment .glb without the VRM plugin and returns the glTF scene", async () => {
+  it("loads a garment .glb with the VRM loader plugin (for VRMC_materials_mtoon) and returns the glTF scene", async () => {
     const gltfScene = fakeScene("gltf");
     mocks.state.loadAsync.mockResolvedValue({ scene: gltfScene.scene, userData: {} });
 
     const model = await loadVrmModel("/api/avatar/assets/g.glb", "glb");
 
-    expect(mocks.state.registered).toHaveLength(0);
+    expect(mocks.state.registered).toHaveLength(1);
+    const parser = { parser: true };
+    const plugin = mocks.state.registered[0]!(parser);
+    expect(plugin).toBeInstanceOf(mocks.VRMLoaderPlugin);
+    expect(mocks.state.pluginParsers).toEqual([parser]);
     expect(model.root).toBe(gltfScene.scene);
     expect(model.vrm).toBeNull();
     model.dispose?.();

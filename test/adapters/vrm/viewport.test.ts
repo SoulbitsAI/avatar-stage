@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => {
     context: unknown;
     sizes: Array<{ width: number; height: number; updateStyle: boolean }> = [];
     renders: Array<{ scene: unknown; camera: unknown }> = [];
+    shadowMap = { enabled: false, type: 0, needsUpdate: false };
     disposed = false;
 
     constructor(parameters: { canvas?: unknown; context?: unknown } = {}) {
@@ -132,6 +133,31 @@ const mocks = vi.hoisted(() => {
 
   class MockDirectionalLight {
     position = { set: vi.fn() };
+    castShadow = false;
+    shadow = {
+      mapSize: {
+        x: 512,
+        y: 512,
+        set(x: number, y: number) {
+          this.x = x;
+          this.y = y;
+        },
+      },
+      bias: 0,
+      normalBias: 0,
+      radius: 1,
+      intensity: 1,
+      needsUpdate: false,
+      camera: {
+        left: -5,
+        right: 5,
+        top: 5,
+        bottom: -5,
+        near: 0.5,
+        far: 500,
+        updateProjectionMatrix: vi.fn(),
+      },
+    };
     constructor(
       public color?: number,
       public intensity?: number,
@@ -168,12 +194,35 @@ vi.mock("three", () => ({
   Box3: mocks.MockBox3,
   AmbientLight: mocks.MockAmbientLight,
   DirectionalLight: mocks.MockDirectionalLight,
+  PCFShadowMap: 1,
 }));
 
 import { VrmAdapter, VrmAdapterError } from "../../../src/adapters/vrm/adapter.js";
 import { defaultVrmViewportFactory } from "../../../src/adapters/vrm/runtime.js";
+import {
+  RENDER_SHADOW_RADIUS,
+  lightDirectionPosition,
+  resolveRenderSettings,
+} from "../../../src/render.js";
+import {
+  VRM_SHADOW_BIAS,
+  VRM_SHADOW_MAP_SIZE,
+  VRM_SHADOW_NORMAL_BIAS,
+  fitDirectionalShadowCamera,
+} from "../../../src/adapters/vrm/runtime.js";
 import { createInitialState } from "../../../src/reducer.js";
-import { FakeModelLoader, FakeNode, lookDocument, modelAsset, resolvedLook } from "./fakes.js";
+import {
+  ARMATURE,
+  FakeHumanoid,
+  FakeModelLoader,
+  FakeNode,
+  bodyDocument,
+  bodyLook,
+  garmentLook,
+  lookDocument,
+  modelAsset,
+  resolvedLook,
+} from "./fakes.js";
 
 const STATE = createInitialState({ entityId: "entity-1" });
 
@@ -491,6 +540,180 @@ describe("defaultVrmViewportFactory", () => {
   });
 });
 
+describe("defaultVrmViewportFactory ? Face / Body views (D295, 0.9.0)", () => {
+  it("frames body, face (with the head bone), a custom preset, clear and keeps the chosen view", async () => {
+    const { canvas } = fakeCanvas({ width: 640, height: 480 });
+    const root = { name: "Body" };
+    const bounds = { min: [-0.6, 0, -0.2] as [number, number, number], max: [0.6, 1.6, 0.2] as [number, number, number] };
+    mocks.state.boxes.set(root, bounds);
+    const head = {
+      name: "head",
+      getWorldPosition(target: { x?: number; y?: number; z?: number }) {
+        target.x = 0.05;
+        target.y = 1.4;
+        target.z = -0.015;
+        return target;
+      },
+    };
+    const viewport = defaultVrmViewportFactory(canvas as never)!;
+    viewport.render(root as never, 0, head as never);
+    await waitForRenderer();
+    viewport.render(root as never, 16, head as never);
+
+    const camera = mocks.state.cameras[0]!;
+    const tan = Math.tan((30 * Math.PI) / 360);
+    const bodyDistance = ((1.6 / 2) * 1.1) / tan;
+    const expectCamera = (
+      position: [number, number, number],
+      target: [number, number, number],
+    ) => {
+      const p = camera.positionSetCalls.at(-1)!;
+      const t = camera.lookAtCalls.at(-1)!;
+      expect(p).toHaveLength(3);
+      expect(t).toHaveLength(3);
+      expect(p[0]).toBeCloseTo(position[0], 6);
+      expect(p[1]).toBeCloseTo(position[1], 6);
+      expect(p[2]).toBeCloseTo(position[2], 6);
+      expect(t[0]).toBeCloseTo(target[0], 6);
+      expect(t[1]).toBeCloseTo(target[1], 6);
+      expect(t[2]).toBeCloseTo(target[2], 6);
+    };
+
+    // Body: the whole model with 10 % margins, unchanged from 0.7.0.
+    expectCamera([0, 0.8, bodyDistance], [0, 0.8, 0]);
+
+    // Face with a head bone at y=1.4: head height = 0.23 (span 0.2 * 1.15),
+    // head ~60 % of the view, head centre 40 % from the top, centred on the head.
+    const headHeight = 0.2 * 1.15;
+    const visibleHeight = headHeight / 0.6;
+    const headCenterY = Math.min(1.6 - headHeight / 2, 1.4 + headHeight * 0.35);
+    const targetY = headCenterY - 0.1 * visibleHeight;
+    const faceDistance = visibleHeight / 2 / tan;
+    viewport.setView!("face");
+    expectCamera([0.05, targetY, -0.015 + faceDistance], [0.05, targetY, -0.015]);
+
+    // The same root rendered again (garment / stance update) keeps Face.
+    const lookAtCount = camera.lookAtCalls.length;
+    viewport.render(root as never, 32, head as never);
+    expect(camera.lookAtCalls).toHaveLength(lookAtCount);
+    expectCamera([0.05, targetY, -0.015 + faceDistance], [0.05, targetY, -0.015]);
+
+    // Any other known preset frames from its normalised geometry.
+    viewport.setView!({ center: [0.5, 0.3], scale: 2 });
+    expectCamera([0, 1.12, bodyDistance / 2], [0, 1.12, 0]);
+
+    // Body and a cleared view return to today's framing.
+    viewport.setView!("body");
+    expectCamera([0, 0.8, bodyDistance], [0, 0.8, 0]);
+    viewport.setView!("face");
+    viewport.setView!(null);
+    expectCamera([0, 0.8, bodyDistance], [0, 0.8, 0]);
+
+    // An unknown direct view leaves the camera untouched.
+    viewport.setView!("face");
+    const beforeUnknown = camera.positionSetCalls.length;
+    viewport.setView!("ghost");
+    expect(camera.positionSetCalls).toHaveLength(beforeUnknown);
+    expectCamera([0.05, targetY, -0.015 + faceDistance], [0.05, targetY, -0.015]);
+    viewport.dispose();
+  });
+
+  it("keeps the Face view through a real adapter garment switch (fake model and bounds)", async () => {
+    const { canvas } = fakeCanvas({ width: 640, height: 480 });
+    const bodyRoot = new FakeNode("BodyRoot");
+    const garmentRoot = new FakeNode("GarmentRoot");
+    const humanoid = new FakeHumanoid(["head"], { head: [0, 1.4, -0.015] });
+    mocks.state.boxes.set(bodyRoot, { min: [-0.6, 0, -0.2], max: [0.6, 1.6, 0.2] });
+    mocks.state.boxes.set(garmentRoot, { min: [-0.6, 0, -0.2], max: [0.6, 1.6, 0.2] });
+    const loader = new FakeModelLoader();
+    loader.add("/api/avatar/assets/body-1-model", {
+      root: bodyRoot,
+      vrm: { scene: bodyRoot, humanoid },
+    });
+    loader.add("/api/avatar/assets/garment-top-model", { root: garmentRoot });
+    const doc = bodyDocument({
+      body: bodyLook(),
+      garments: [garmentLook({ id: "garment-top", manifest: { armature: ARMATURE, attach: "skinned" } })],
+    });
+    const adapter = new VrmAdapter(
+      { transitionMs: 300, now: () => 0 },
+      { loadModel: loader.load, log: () => {} },
+    );
+    await adapter.loadAppearance(doc as never);
+    await adapter.mount(canvas as never, STATE);
+    await waitForRenderer();
+    adapter.update(STATE, 16);
+    const camera = mocks.state.cameras[0]!;
+    const tan = Math.tan((30 * Math.PI) / 360);
+    const bodyDistance = ((1.6 / 2) * 1.1) / tan;
+    expect(camera.lookAtCalls.at(-1)).toEqual([0, 0.8, 0]);
+    expect(camera.positionSetCalls.at(-1)![2]).toBeCloseTo(bodyDistance, 6);
+
+    expect(adapter.setView("face")).toMatchObject({ ok: true, applied: true });
+    const headHeight = 0.2 * 1.15;
+    const visibleHeight = headHeight / 0.6;
+    const targetY = 1.4 + headHeight * 0.35 - 0.1 * visibleHeight;
+    const faceDistance = visibleHeight / 2 / tan;
+    const expectFace = () => {
+      const target = camera.lookAtCalls.at(-1)!;
+      const position = camera.positionSetCalls.at(-1)!;
+      expect(target[0]).toBeCloseTo(0, 6);
+      expect(target[1]).toBeCloseTo(targetY, 6);
+      expect(target[2]).toBeCloseTo(-0.015, 6);
+      expect(position[0]).toBeCloseTo(0, 6);
+      expect(position[1]).toBeCloseTo(targetY, 6);
+      expect(position[2]).toBeCloseTo(-0.015 + faceDistance, 6);
+    };
+    expectFace();
+
+    const loads = adapter.getDiagnostics().modelLoads;
+    adapter.setGarments({
+      appearance_id: "appearance-1",
+      garments: [],
+      garments_off: ["garment-top"],
+    });
+    expect(adapter.getDiagnostics().garmentsOff).toEqual(["garment-top"]);
+    expect(adapter.getDiagnostics().modelLoads).toBe(loads);
+    // The garment switch drew again but kept the Face camera framing.
+    expectFace();
+    adapter.destroy();
+    expect(adapter.getDiagnostics().status).toBe("destroyed");
+  });
+
+  it("falls back to the box's top 15 % for Face when the model has no head bone", async () => {
+    const { canvas } = fakeCanvas({ width: 320, height: 240 });
+    const root = { name: "BodyNoHead" };
+    mocks.state.boxes.set(root, { min: [0, 0, 0], max: [0, 1.6, 0] });
+    const viewport = defaultVrmViewportFactory(canvas as never)!;
+    viewport.render(root as never, 0);
+    await waitForRenderer();
+    viewport.render(root as never, 16);
+
+    const camera = mocks.state.cameras[0]!;
+    viewport.setView!("face");
+    const tan = Math.tan((30 * Math.PI) / 360);
+    const headHeight = 1.6 * 0.15;
+    const visibleHeight = headHeight / 0.6;
+    const targetY = 1.6 - headHeight / 2 - 0.1 * visibleHeight;
+    const distance = visibleHeight / 2 / tan;
+    const target = camera.lookAtCalls.at(-1)!;
+    const position = camera.positionSetCalls.at(-1)!;
+    expect(target[0]).toBeCloseTo(0, 6);
+    expect(target[1]).toBeCloseTo(targetY, 6);
+    expect(target[2]).toBeCloseTo(0, 6);
+    expect(position[0]).toBeCloseTo(0, 6);
+    expect(position[1]).toBeCloseTo(targetY, 6);
+    expect(position[2]).toBeCloseTo(distance, 6);
+
+    // Re-framing a changed root keeps the chosen Face view.
+    const next = { name: "BodyNext" };
+    mocks.state.boxes.set(next, { min: [0, 0, 0], max: [0, 1.2, 0] });
+    viewport.render(next as never, 32);
+    expect(camera.lookAtCalls.at(-1)![1]).toBeGreaterThan(0.8);
+    viewport.dispose();
+  });
+});
+
 describe("VrmAdapter — mount (container target and no blank ready)", () => {
   it("rejects with mount_failed and reports not mounted when no WebGL2 canvas can be resolved", async () => {
     const adapter = new VrmAdapter(
@@ -587,5 +810,351 @@ describe("VrmAdapter — mount (container target and no blank ready)", () => {
     expect(renderer.disposed).toBe(true);
     expect(created.parentNode).toBeNull();
     expect(mocks.state.events).toContain("canvas.remove");
+  });
+});
+
+describe("defaultVrmViewportFactory — light rig and render settings (0.7.0)", () => {
+  function lights(scene: unknown): {
+    ambient: InstanceType<typeof mocks.MockAmbientLight>[];
+    directional: InstanceType<typeof mocks.MockDirectionalLight>[];
+  } {
+    const objects = (scene as { objects: unknown[] }).objects;
+    return {
+      ambient: objects.filter(
+        (object): object is InstanceType<typeof mocks.MockAmbientLight> =>
+          object instanceof mocks.MockAmbientLight,
+      ),
+      directional: objects.filter(
+        (object): object is InstanceType<typeof mocks.MockDirectionalLight> =>
+          object instanceof mocks.MockDirectionalLight,
+      ),
+    };
+  }
+
+  function lastPositionCalls(light: InstanceType<typeof mocks.MockDirectionalLight>): unknown[][] {
+    const set = light.position.set as unknown as { mock: { calls: unknown[][] } };
+    return set.mock.calls;
+  }
+
+  async function mountedViewport() {
+    const { canvas } = fakeCanvas({ width: 640, height: 480 });
+    const viewport = defaultVrmViewportFactory(canvas as never);
+    expect(viewport).not.toBeNull();
+    const root = { name: "ModelRoot" };
+    viewport!.render(root as never, 0);
+    await waitForRenderer();
+    viewport!.render(root as never, 16);
+    return { viewport: viewport!, root };
+  }
+
+  it("without render uses exactly the 0.6.0 two lights, at their values, with no fill and no tone mapping", async () => {
+    const { viewport, root } = await mountedViewport();
+    const renderer = mocks.state.renderers[0]!;
+    const scene = mocks.state.scenes[0]!;
+    const { ambient, directional } = lights(scene);
+
+    expect(ambient).toHaveLength(1);
+    expect(ambient[0]?.color).toBe(0xffffff);
+    expect(ambient[0]?.intensity).toBeCloseTo(1.6, 6);
+
+    expect(directional).toHaveLength(1);
+    expect(directional[0]?.color).toBe(0xffffff);
+    expect(directional[0]?.intensity).toBeCloseTo(1.4, 6);
+    expect(lastPositionCalls(directional[0]!).at(-1)).toEqual([1, 2, 2]);
+
+    const renderLike = renderer as unknown as { toneMapping?: number; toneMappingExposure?: number };
+    expect(renderLike.toneMapping).toBe(0);
+    expect(renderLike.toneMappingExposure).toBe(1);
+    expect(scene.objects).toContain(root);
+    viewport.dispose();
+  });
+
+  it("setRender moves and scales the key and ambient, adds the Toon fill, and switches tone mapping", async () => {
+    const { viewport } = await mountedViewport();
+    const renderer = mocks.state.renderers[0]!;
+    const scene = mocks.state.scenes[0]!;
+
+    viewport.setRender!(
+      resolveRenderSettings({
+        style: "toon",
+        outline: { width: 0 },
+        light: {
+          direction: "left",
+          color: "#ffccaa",
+          strength: 2,
+          ambient: 0.5,
+        },
+        tone: { mode: "aces", exposure: 1.5 },
+      }),
+    );
+
+    const toon = lights(scene);
+    expect(toon.ambient).toHaveLength(1);
+    expect(toon.ambient[0]?.color).toBe(0xffccaa);
+    expect(toon.ambient[0]?.intensity).toBeCloseTo(0.8, 6);
+    expect(toon.directional).toHaveLength(2);
+    const key = toon.directional[0]!;
+    const fill = toon.directional[1]!;
+    expect(key.intensity).toBeCloseTo(2.8, 6);
+    expect(key.color).toBe(0xffccaa);
+    expect(lastPositionCalls(key).at(-1)).toEqual(
+      expect.arrayContaining(lightDirectionPosition("left").map((n) => expect.closeTo(n, 6))),
+    );
+    expect(fill.intensity).toBeCloseTo(0.56, 6);
+    expect(fill.color).toBe(0xffccaa);
+    expect(lastPositionCalls(fill).at(-1)).toEqual(
+      expect.arrayContaining(lightDirectionPosition("right").map((n) => expect.closeTo(n, 6))),
+    );
+    const renderLike = renderer as unknown as { toneMapping?: number; toneMappingExposure?: number };
+    expect(renderLike.toneMapping).toBe(4);
+    expect(renderLike.toneMappingExposure).toBe(1.5);
+
+    viewport.setRender!(resolveRenderSettings({ style: "toon", outline: { width: 0 } }));
+    const toonDefaults = lights(scene);
+    expect(toonDefaults.directional).toHaveLength(2);
+    expect(toonDefaults.ambient[0]?.intensity).toBeCloseTo(1.6, 6);
+    expect(toonDefaults.directional[0]?.intensity).toBeCloseTo(1.4, 6);
+    // D294: Toon without settings lights from the left (Soft keeps frontRight).
+    expect(lastPositionCalls(toonDefaults.directional[0]!).at(-1)).toEqual(
+      expect.arrayContaining(lightDirectionPosition("left").map((n) => expect.closeTo(n, 6))),
+    );
+    expect(renderLike.toneMapping).toBe(0);
+    expect(renderLike.toneMappingExposure).toBe(1);
+
+    viewport.setRender!(resolveRenderSettings(null));
+    const soft = lights(scene);
+    expect(soft.directional).toHaveLength(1);
+    expect(soft.directional[0]?.intensity).toBeCloseTo(1.4, 6);
+    expect(soft.ambient[0]?.intensity).toBeCloseTo(1.6, 6);
+    expect(lastPositionCalls(soft.directional[0]!).at(-1)).toEqual([1, 2, 2]);
+    viewport.dispose();
+  });
+
+  it("applies light.height to the key and fill positions while the 40-degree defaults are unchanged", async () => {
+    const { viewport } = await mountedViewport();
+    const scene = mocks.state.scenes[0]!;
+
+    // Soft default remains the exact 0.6.0 position at height 40.
+    const soft = lights(scene);
+    expect(lastPositionCalls(soft.directional[0]!).at(-1)).toEqual([1, 2, 2]);
+
+    // Anime/explicit height 60: frontRight uses the radius-3 formula at 60 degrees.
+    viewport.setRender!(
+      resolveRenderSettings({
+        style: "anime",
+        light: { direction: "frontRight", height: 60 },
+      }),
+    );
+    const high = lights(scene);
+    const expectedHigh = lightDirectionPosition("frontRight", 60);
+    expect(lastPositionCalls(high.directional[0]!).at(-1)).toEqual(
+      expect.arrayContaining(expectedHigh.map((n) => expect.closeTo(n, 6))),
+    );
+    expect(lastPositionCalls(high.directional[0]!).at(-1)![1]).toBeGreaterThan(2);
+
+    // Toon's fill follows the same elevation on the opposite azimuth.
+    viewport.setRender!(
+      resolveRenderSettings({
+        style: "toon",
+        light: { direction: "left", height: 55 },
+      }),
+    );
+    const toonHigh = lights(scene);
+    expect(toonHigh.directional).toHaveLength(2);
+    expect(lastPositionCalls(toonHigh.directional[0]!).at(-1)).toEqual(
+      expect.arrayContaining(
+        lightDirectionPosition("left", 55).map((n) => expect.closeTo(n, 6)),
+      ),
+    );
+    expect(lastPositionCalls(toonHigh.directional[1]!).at(-1)).toEqual(
+      expect.arrayContaining(
+        lightDirectionPosition("right", 55).map((n) => expect.closeTo(n, 6)),
+      ),
+    );
+
+    // Back to Soft with no fields: the built-in 40-degree default is unchanged.
+    viewport.setRender!(resolveRenderSettings(null));
+    const back = lights(scene);
+    expect(lastPositionCalls(back.directional[0]!).at(-1)).toEqual([1, 2, 2]);
+    viewport.dispose();
+  });
+
+  it("keeps the shadow map disabled and the key light non-casting by default (off for every style)", async () => {
+    const { viewport, root } = await mountedViewport();
+    const renderer = mocks.state.renderers[0]!;
+    const scene = mocks.state.scenes[0]!;
+    const key = lights(scene).directional[0]!;
+
+    expect(renderer.shadowMap.enabled).toBe(false);
+    expect(key.castShadow).toBe(false);
+    expect(key.shadow.intensity).toBe(0);
+    expect(key.shadow.camera.left).toBe(-1.5);
+    expect(scene.objects).toContain(root);
+    viewport.dispose();
+  });
+
+  it("enables the 1024 PCF shadow map for soft and strong, sets the strength and fits the camera to the bounds", async () => {
+    const { canvas } = fakeCanvas({ width: 640, height: 480 });
+    const viewport = defaultVrmViewportFactory(canvas as never);
+    expect(viewport).not.toBeNull();
+    const root = { name: "ModelRoot" };
+    mocks.state.boxes.set(root, {
+      min: [-0.5, 0, -0.5],
+      max: [0.5, 1.8, 0.5],
+    });
+    viewport!.render(root as never, 0);
+    await waitForRenderer();
+    viewport!.render(root as never, 16);
+    const renderer = mocks.state.renderers[0]!;
+    const scene = mocks.state.scenes[0]!;
+    const key = lights(scene).directional[0]!;
+
+    // Default off: no shadow map, no casting, fallback frustum remains.
+    expect(renderer.shadowMap.enabled).toBe(false);
+    expect(key.castShadow).toBe(false);
+
+    viewport!.setRender!(
+      resolveRenderSettings({ style: "anime", light: { shadows: "soft", height: 40 } }),
+    );
+    expect(renderer.shadowMap.enabled).toBe(true);
+    // PCFShadowMap is 1 (three r188's soft PCF; PCFSoftShadowMap is removed).
+    expect(renderer.shadowMap.type).toBe(1);
+    expect(key.castShadow).toBe(true);
+    expect(key.shadow.intensity).toBeCloseTo(0.6, 6);
+    expect(key.shadow.mapSize.x).toBe(VRM_SHADOW_MAP_SIZE);
+    expect(key.shadow.mapSize.y).toBe(VRM_SHADOW_MAP_SIZE);
+    expect(key.shadow.radius).toBe(RENDER_SHADOW_RADIUS);
+    expect(key.shadow.bias).toBe(VRM_SHADOW_BIAS);
+    expect(key.shadow.normalBias).toBe(VRM_SHADOW_NORMAL_BIAS);
+    expect(key.shadow.camera.updateProjectionMatrix).toHaveBeenCalled();
+    const expectedFit = fitDirectionalShadowCamera(
+      [1, 2, 2],
+      { min: [-0.5, 0, -0.5], max: [0.5, 1.8, 0.5] },
+    );
+    expect(key.shadow.camera.left).toBeCloseTo(expectedFit.left, 6);
+    expect(key.shadow.camera.right).toBeCloseTo(expectedFit.right, 6);
+    expect(key.shadow.camera.top).toBeCloseTo(expectedFit.top, 6);
+    expect(key.shadow.camera.bottom).toBeCloseTo(expectedFit.bottom, 6);
+    expect(key.shadow.camera.near).toBeCloseTo(expectedFit.near, 6);
+    expect(key.shadow.camera.far).toBeCloseTo(expectedFit.far, 6);
+    // The frustum covers the avatar box (inside the ±radius square).
+    const radius = expectedFit.right;
+    expect(radius).toBeGreaterThan(0.9);
+    expect(expectedFit.near).toBeGreaterThan(0);
+    expect(expectedFit.far).toBeGreaterThan(expectedFit.near);
+
+    viewport!.setRender!(
+      resolveRenderSettings({ style: "anime", light: { shadows: "strong", height: 60 } }),
+    );
+    expect(renderer.shadowMap.enabled).toBe(true);
+    expect(key.shadow.intensity).toBe(1);
+    // The light moved to height 60: the fitted frustum is recomputed.
+    const highFit = fitDirectionalShadowCamera(
+      lightDirectionPosition("frontRight", 60),
+      { min: [-0.5, 0, -0.5], max: [0.5, 1.8, 0.5] },
+    );
+    expect(key.shadow.camera.right).toBeCloseTo(highFit.right, 6);
+
+    // Off again: the shadow map is disabled and the key stops casting.
+    viewport!.setRender!(resolveRenderSettings({ style: "anime", light: { shadows: "off" } }));
+    expect(renderer.shadowMap.enabled).toBe(false);
+    expect(key.castShadow).toBe(false);
+    expect(key.shadow.intensity).toBe(0);
+    viewport!.dispose();
+  });
+});
+
+describe("fitDirectionalShadowCamera", () => {
+  it("fits the box with margins and falls back without bounds", () => {
+    const fallback = fitDirectionalShadowCamera([1, 2, 2], null);
+    expect(fallback).toEqual({
+      left: -1.5,
+      right: 1.5,
+      top: 1.5,
+      bottom: -1.5,
+      near: 0.1,
+      far: 10,
+    });
+    const fit = fitDirectionalShadowCamera([1, 2, 2], {
+      min: [-0.5, 0, -0.5],
+      max: [0.5, 1.8, 0.5],
+    });
+    expect(fit.right).toBe(-fit.left);
+    expect(fit.top).toBe(fit.right);
+    expect(fit.bottom).toBe(-fit.right);
+    expect(fit.near).toBeLessThan(fit.far);
+    expect(fit.right).toBeGreaterThan(0);
+  });
+});
+
+describe("defaultVrmViewportFactory — graphics shortage seam (0.8.0)", () => {
+  it("notifies on webglcontextlost once per loss, re-notifies after restore, and removes listeners on dispose", () => {
+    const listeners = new Map<string, (event?: unknown) => void>();
+    const removeEventListener = vi.fn((type: string, listener: (event?: unknown) => void) => {
+      if (listeners.get(type) === listener) listeners.delete(type);
+    });
+    const canvas = {
+      width: 640,
+      height: 480,
+      getContext: vi.fn(() => ({ webgl2: true })),
+      addEventListener: vi.fn((type: string, listener: (event?: unknown) => void) => {
+        listeners.set(type, listener);
+      }),
+      removeEventListener,
+    };
+    const viewport = defaultVrmViewportFactory(canvas as never);
+    expect(viewport).not.toBeNull();
+    expect(listeners.has("webglcontextlost")).toBe(true);
+    expect(listeners.has("webglcontextrestored")).toBe(true);
+    const seen: unknown[] = [];
+    viewport!.onGraphicsMemoryError?.((error) => seen.push(error));
+    const event = { preventDefault: vi.fn() };
+
+    listeners.get("webglcontextlost")?.(event);
+    expect(event.preventDefault).toHaveBeenCalled();
+    expect(seen).toHaveLength(1);
+    expect((seen[0] as Error).message).toMatch(/context lost/i);
+
+    listeners.get("webglcontextlost")?.(event);
+    expect(seen).toHaveLength(1);
+
+    listeners.get("webglcontextrestored")?.({});
+    listeners.get("webglcontextlost")?.(event);
+    expect(seen).toHaveLength(2);
+
+    // A handler registered after a loss is told immediately.
+    const late: unknown[] = [];
+    viewport!.onGraphicsMemoryError?.((error) => late.push(error));
+    expect(late).toHaveLength(1);
+
+    viewport!.dispose();
+    expect(removeEventListener).toHaveBeenCalledWith("webglcontextlost", expect.any(Function));
+    expect(removeEventListener).toHaveBeenCalledWith("webglcontextrestored", expect.any(Function));
+  });
+
+  it("throws on render when the context is lost or getError reports OUT_OF_MEMORY", async () => {
+    let lost = false;
+    let glError = 0;
+    const context = {
+      webgl2: true,
+      isContextLost: () => lost,
+      getError: () => glError,
+    };
+    const { canvas } = fakeCanvas({ width: 320, height: 240, context });
+    const viewport = defaultVrmViewportFactory(canvas as never);
+    expect(viewport).not.toBeNull();
+    const root = { name: "ModelRoot" };
+    viewport!.render(root as never, 0);
+    await waitForRenderer();
+    viewport!.render(root as never, 16);
+
+    lost = true;
+    expect(() => viewport!.render(root as never, 16)).toThrow(/context lost/i);
+    lost = false;
+    glError = 0x0505;
+    expect(() => viewport!.render(root as never, 16)).toThrow(/OUT_OF_MEMORY/);
+    glError = 0;
+    viewport!.render(root as never, 16);
+    viewport!.dispose();
   });
 });

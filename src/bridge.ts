@@ -247,6 +247,7 @@ export function channelOf(envelope: BridgeEnvelope): BridgeChannel {
       case "APPEARANCE_UPDATE":
       case STAGE_LOCAL_EVENT_TYPE.SET_GARMENTS:
       case STAGE_LOCAL_EVENT_TYPE.SET_BLINK:
+      case STAGE_LOCAL_EVENT_TYPE.SET_RENDER:
         return BRIDGE_CHANNEL.APPEARANCE;
       case "AI_EXPRESSION_UPDATE":
       case "EXPRESSION_SET":

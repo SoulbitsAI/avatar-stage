@@ -300,3 +300,13 @@ describe("sheet adapter view contract (0.2.0)", () => {
     ).toBeUndefined();
   });
 });
+
+describe("sheet adapter render settings (0.7.0)", () => {
+  it("ignores render and answers setRender without an error", () => {
+    const { adapter } = makeAdapter();
+    expect(() => adapter.setRender({ render: { style: "toon", outline: { width: 1 } } })).not.toThrow();
+    expect(() => adapter.setRender({ render: null })).not.toThrow();
+    adapter.loadAppearance({ ...manifest, render: { style: "toon" } } as never);
+    expect(() => adapter.setRender({ render: { style: "toon" } })).not.toThrow();
+  });
+});

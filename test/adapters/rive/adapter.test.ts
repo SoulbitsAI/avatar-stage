@@ -994,3 +994,13 @@ describe("blink scheduler trigger (0.6.0)", () => {
     expect(input(session, "blink").fires).toBe(2);
   });
 });
+
+describe("rive adapter render settings (0.7.0)", () => {
+  it("ignores render and answers setRender without an error", async () => {
+    const { adapter } = makeAdapter();
+    expect(() => adapter.setRender({ render: { style: "toon", outline: { width: 1 } } })).not.toThrow();
+    expect(() => adapter.setRender({ render: null })).not.toThrow();
+    await adapter.loadAppearance(MANIFEST as never);
+    expect(() => adapter.setRender({ render: { style: "toon" } })).not.toThrow();
+  });
+});

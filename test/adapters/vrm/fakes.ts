@@ -8,6 +8,7 @@
  * attach, armature warnings, `hides`, the clothed-outfit guard).
  */
 
+import type { ResolvedRenderSettings } from "../../../src/render.js";
 import type {
   LoadedVrmModel,
   VrmBoneLike,
@@ -16,12 +17,14 @@ import type {
   VrmHumanoidLike,
   VrmLike,
   VrmModelFormat,
+  VrmModelLoadOptions,
   VrmModelLoader,
   VrmNodeLike,
   VrmSkeletonLike,
   VrmViewport,
   VrmViewportFactory,
 } from "../../../src/adapters/vrm/runtime.js";
+import type { VrmViewRequest } from "../../../src/adapters/vrm/framing.js";
 
 /** One fake bone. */
 export class FakeBone implements VrmBoneLike {
@@ -121,6 +124,8 @@ export interface FakeModelSpec {
   vrm?: VrmLike | null;
   /** Throw from the load (a corrupt file / network failure). */
   fail?: Error;
+  /** Return an error for a load at `textureCap` (out-of-memory fake, 0.8.0). */
+  failAtCap?: (textureCap: number | undefined) => Error | null;
   /** Set when the adapter disposed the model. */
   disposed?: boolean;
 }
@@ -128,6 +133,11 @@ export interface FakeModelSpec {
 /** A recording model loader: resolves the specs added by URL. */
 export class FakeModelLoader {
   readonly calls: Array<{ url: string; format: VrmModelFormat }> = [];
+  readonly loadOptions: Array<{
+    url: string;
+    format: VrmModelFormat;
+    options: VrmModelLoadOptions | undefined;
+  }> = [];
   private readonly specs = new Map<string, FakeModelSpec>();
 
   add(url: string, spec: FakeModelSpec): this {
@@ -139,11 +149,14 @@ export class FakeModelLoader {
     return this.specs.get(url);
   }
 
-  readonly load: VrmModelLoader = async (url, format) => {
+  readonly load: VrmModelLoader = async (url, format, options) => {
     this.calls.push({ url, format });
+    this.loadOptions.push({ url, format, options });
     const spec = this.specs.get(url);
     if (!spec) throw new Error(`no fake model registered for ${url}`);
     if (spec.fail) throw spec.fail;
+    const capFailure = spec.failAtCap?.(options?.textureCap);
+    if (capFailure) throw capFailure;
     if (!spec.root) throw new Error(`fake model for ${url} has no root`);
     const model: LoadedVrmModel = {
       root: spec.root,
@@ -171,9 +184,21 @@ export class FakeBoneNode implements VrmBoneNodeLike {
       this.quaternion.w = w;
     },
   };
+  /** Optional world position for framing tests (D295). */
+  worldPosition?: [number, number, number];
+  getWorldPosition?: (target: { x?: number; y?: number; z?: number }) => unknown;
 
-  constructor(name: string) {
+  constructor(name: string, worldPosition?: [number, number, number]) {
     this.name = name;
+    if (worldPosition) {
+      this.worldPosition = [...worldPosition];
+      this.getWorldPosition = (target) => {
+        target.x = worldPosition[0];
+        target.y = worldPosition[1];
+        target.z = worldPosition[2];
+        return target;
+      };
+    }
   }
 }
 
@@ -181,8 +206,10 @@ export class FakeBoneNode implements VrmBoneNodeLike {
 export class FakeHumanoid implements VrmHumanoidLike {
   private readonly nodes = new Map<string, FakeBoneNode>();
 
-  constructor(boneNames: string[]) {
-    for (const name of boneNames) this.nodes.set(name, new FakeBoneNode(name));
+  constructor(boneNames: string[], positions?: Record<string, [number, number, number]>) {
+    for (const name of boneNames) {
+      this.nodes.set(name, new FakeBoneNode(name, positions?.[name]));
+    }
   }
 
   getNormalizedBoneNode(name: string): VrmBoneNodeLike | null {
@@ -278,10 +305,38 @@ export function fakeMotionVrm(options: {
 /** A recording viewport (no GL). */
 export class FakeViewport implements VrmViewport {
   readonly renders: Array<{ root: VrmNodeLike | null; dtSeconds: number }> = [];
+  readonly renderHeads: Array<VrmBoneNodeLike | null | undefined> = [];
+  readonly renderSettings: ResolvedRenderSettings[] = [];
+  readonly viewRequests: Array<{ view: VrmViewRequest; durationMs?: number }> = [];
+  graphicsErrorHandler: ((error: unknown) => void) | null = null;
+  /** When set, the next render throws this error once (out-of-memory fake). */
+  failNextRender: Error | null = null;
   disposed = false;
 
-  render(root: VrmNodeLike | null, dtSeconds: number): void {
+  render(root: VrmNodeLike | null, dtSeconds: number, headBone?: VrmBoneNodeLike | null): void {
+    if (this.failNextRender) {
+      const error = this.failNextRender;
+      this.failNextRender = null;
+      throw error;
+    }
     this.renders.push({ root, dtSeconds });
+    this.renderHeads.push(headBone);
+  }
+
+  setRender(settings: ResolvedRenderSettings): void {
+    this.renderSettings.push(settings);
+  }
+
+  setView(view: VrmViewRequest, options?: { durationMs?: number }): void {
+    this.viewRequests.push({ view, ...(options?.durationMs !== undefined ? { durationMs: options.durationMs } : {}) });
+  }
+
+  onGraphicsMemoryError(handler: (error: unknown) => void): void {
+    this.graphicsErrorHandler = handler;
+  }
+
+  triggerGraphicsMemoryError(error: unknown): void {
+    this.graphicsErrorHandler?.(error);
   }
 
   dispose(): void {

@@ -62,12 +62,44 @@ import type { AppearanceDocument } from "../../document.js";
 import {
   parseSetBlinkPayload,
   parseSetGarmentsPayload,
+  parseSetRenderPayload,
   type SetBlinkPayload,
   type SetGarmentsPayload,
+  type SetRenderPayload,
 } from "../../events.js";
 import type { AvatarStageState } from "../../reducer.js";
+import {
+  resolveRenderSettings,
+  validateRenderSettings,
+  type RenderIssue,
+  type ResolvedRenderSettings,
+} from "../../render.js";
+import {
+  buildTextureQualityNotice,
+  countShrunkTextures,
+  estimateTextureBytes,
+  isGraphicsMemoryError,
+  nextTextureCap,
+  parseGlbTextureImages,
+  parseTextureQuality,
+  planTextureQuality,
+  resolveTextureBudgetBytes,
+  textureErrorText,
+  type StageHostEvent,
+  type TextureImageInfo,
+  type TextureQuality,
+  type TextureQualityReason,
+} from "../../texture.js";
 import type { Viseme } from "../../viseme.js";
-import type { ViewApplyOptions, ViewApplyResult, ViewTarget } from "../../view.js";
+import {
+  cloneViewPreset,
+  resolveViewPresets,
+  type ViewApplyOptions,
+  type ViewApplyResult,
+  type ViewPresets,
+  type ViewTarget,
+} from "../../view.js";
+import { resolveVrmViewInput, type VrmViewRequest } from "./framing.js";
 import {
   applyHides,
   applyOutfitState,
@@ -96,9 +128,12 @@ import {
   defaultVrmModelLoader,
   defaultVrmViewportFactory,
   loadVrmModel,
+  VrmRuntimeLoadError,
   type LoadedVrmModel,
+  type VrmBoneNodeLike,
   type VrmBytesFetch,
   type VrmLog,
+  type VrmModelFormat,
   type VrmModelLoader,
   type VrmNodeLike,
   type VrmViewport,
@@ -112,6 +147,7 @@ export type VrmAdapterErrorCode =
   | "model_load_failed"
   | "garment_load_failed"
   | "mount_failed"
+  | "texture_memory_exhausted"
   | "destroyed";
 
 /** Typed adapter error (the stage surfaces `loadAppearance`/`mount` failures). */
@@ -123,6 +159,30 @@ export class VrmAdapterError extends Error {
     this.name = "VrmAdapterError";
     this.code = code;
   }
+}
+
+/** Pre-scan of one model file's texture dimensions (tests / custom loaders). */
+export type VrmModelInspector = (
+  url: string,
+  format: VrmModelFormat,
+) => Promise<readonly TextureImageInfo[]>;
+
+/** Texture-quality diagnostics reported by `getDiagnostics().textureQuality`. */
+export interface VrmTextureQualityDiagnostics {
+  /** The requested/document quality (`auto` stays `auto`). */
+  quality: TextureQuality;
+  /** The actual longest-edge cap used. */
+  cap: number;
+  /** Number of textures whose longest edge exceeds `cap`. */
+  shrunk: number;
+  /** Estimated bytes at `cap`. */
+  estimatedBytes: number;
+  /** Estimated bytes at the original dimensions. */
+  originalEstimatedBytes: number;
+  /** The resolved budget in bytes (document override or device formula). */
+  budgetBytes: number;
+  /** Why the cap was chosen (`level`, `auto`, or `shortage`). */
+  reason: TextureQualityReason;
 }
 
 /** Variant-owned options hosts pass through `createStage({adapterOptions})`. */
@@ -137,6 +197,15 @@ export interface VrmAdapterOptions {
    * routes that need a token).
    */
   fetchBytes?: VrmBytesFetch;
+  /**
+   * Optional texture-size pre-scan for custom/injected model loaders (0.8.0).
+   * The default loader pre-scans the `.vrm`/`.glb` bytes itself.
+   */
+  inspectModel?: VrmModelInspector;
+  /** Host-directed stage events (0.8.0): `texture_quality` notices. */
+  onEvent?: (event: StageHostEvent) => void;
+  /** Async adapter error sink (0.8.0): `texture_memory_exhausted`. */
+  onError?: (error: unknown) => void;
   /** Override the renderer shell (tests, or a host that renders the scene itself). */
   createViewport?: VrmViewportFactory;
   /** Debug/warning sink. Defaults to `console.warn` when available, else silence. */
@@ -178,6 +247,10 @@ export interface VrmAdapterDiagnostics {
   issues: VrmManifestIssue[];
   /** Motion rig diagnostics (rest pose, active expression, blink). */
   motion: VrmMotionDiagnostics;
+  /** Current resolved render settings (0.7.0; defaults are Soft / today's look). */
+  render: ResolvedRenderSettings;
+  /** Texture quality plan of the loaded model (0.8.0), or null before a load. */
+  textureQuality: VrmTextureQualityDiagnostics | null;
 }
 
 interface VrmTarget {
@@ -191,6 +264,25 @@ interface VrmTarget {
   garments: VrmManifest[];
   garmentsOff: VrmManifest[];
   issues: VrmManifestIssue[];
+  /** Raw `document.render` effective settings at mount (validated later). */
+  renderRaw: unknown;
+  /** Raw `document.textureQuality` (validated at load, 0.8.0). */
+  textureQualityRaw: unknown;
+  /** Raw `document.textureBudgetBytes` (validated at load, 0.8.0). */
+  textureBudgetRaw: unknown;
+}
+
+interface TextureLoadContext {
+  target: VrmTarget;
+  requestedQuality: TextureQuality;
+  budgetBytes: number;
+  textures: TextureImageInfo[];
+}
+
+interface ModelSourceEntry {
+  source: VrmModelSource;
+  label: string;
+  errorCode: "model_load_failed" | "garment_load_failed";
 }
 
 interface VrmGarmentSession {
@@ -241,6 +333,16 @@ function readVrmOptions(raw: Record<string, unknown> | undefined): VrmAdapterOpt
   if (typeof createViewport === "function") {
     options.createViewport = createViewport as VrmViewportFactory;
   }
+  const inspectModel = raw.inspectModel;
+  if (typeof inspectModel === "function") {
+    options.inspectModel = inspectModel as VrmModelInspector;
+  }
+  const onEvent = raw.onEvent;
+  if (typeof onEvent === "function") {
+    options.onEvent = onEvent as (event: StageHostEvent) => void;
+  }
+  const onError = raw.onError;
+  if (typeof onError === "function") options.onError = onError as (error: unknown) => void;
   const log = raw.log;
   if (typeof log === "function") options.log = log as VrmLog;
   const motionRaw = raw.motion;
@@ -252,6 +354,34 @@ function readVrmOptions(raw: Record<string, unknown> | undefined): VrmAdapterOpt
     if (motion.idle !== undefined || motion.random !== undefined) options.motion = motion;
   }
   return options;
+}
+
+function parseRecord(value: unknown): Record<string, unknown> | null {
+  if (typeof value === "string") {
+    try {
+      return maybeRecord(JSON.parse(value) as unknown);
+    } catch {
+      return null;
+    }
+  }
+  return maybeRecord(value);
+}
+
+/** Pull authored `views` / `anchors` from whatever raw shape a look arrived in. */
+function viewFieldsFromRaw(raw: unknown, depth = 0): { views?: unknown; anchors?: unknown } {
+  if (depth > 4) return {};
+  const record = parseRecord(raw);
+  if (!record) return {};
+  if (record.views !== undefined || record.anchors !== undefined) {
+    return { views: record.views, anchors: record.anchors };
+  }
+  for (const key of ["manifest", "look", "body"]) {
+    if (record[key] !== undefined) {
+      const found = viewFieldsFromRaw(record[key], depth + 1);
+      if (found.views !== undefined || found.anchors !== undefined) return found;
+    }
+  }
+  return {};
 }
 
 function maybeRecord(value: unknown): Record<string, unknown> | null {
@@ -337,6 +467,11 @@ export class VrmAdapter implements StageAdapter {
 
   private readonly log: VrmLog;
   private readonly loadModel: VrmModelLoader;
+  private readonly usingDefaultLoader: boolean;
+  private readonly fetchBytes: VrmBytesFetch | undefined;
+  private readonly inspectModel: VrmModelInspector | undefined;
+  private readonly emitHostEvent: (event: StageHostEvent) => void;
+  private readonly reportAdapterError: (error: unknown) => void;
   private readonly viewportFactory: VrmViewportFactory;
   private readonly motion: VrmMotionOptions;
   /** The stage's transition budget (ms): the crossfade used when no transition was requested. */
@@ -345,6 +480,10 @@ export class VrmAdapter implements StageAdapter {
   private lastCrossfadeMs: number;
   /** Blink switch (0.6.0): default on; applied to every rig the adapter creates. */
   private blinkEnabled = true;
+  /** Current resolved render settings (0.7.0); defaults are Soft / today's look. */
+  private renderSettings: ResolvedRenderSettings = resolveRenderSettings(null);
+  /** Current camera view request (D295, 0.9.0); kept across garment/stance changes. */
+  private viewRequest: VrmViewRequest = { kind: "body" };
 
   private session: VrmSession | null = null;
   private viewport: VrmViewport | null = null;
@@ -356,15 +495,27 @@ export class VrmAdapter implements StageAdapter {
   private issues: VrmManifestIssue[] = [];
   private readonly warnings: string[] = [];
   private readonly logged = new Set<string>();
+  /** Texture quality context of the mounted/last load (0.8.0). */
+  private textureContext: TextureLoadContext | null = null;
+  /** Actual cap of the currently ready model (longest edge, px). */
+  private textureCap: number | null = null;
+  /** Why the current cap was chosen (level / auto / shortage). */
+  private textureReason: TextureQualityReason | null = null;
+  private retryingTextureShortage = false;
 
   constructor(createOptions: AdapterCreateOptions, options: VrmAdapterOptions = {}) {
     this.log = options.log ?? defaultLog();
     const fetchBytes = options.fetchBytes;
+    this.fetchBytes = fetchBytes;
+    this.usingDefaultLoader = options.loadModel === undefined;
     this.loadModel =
       options.loadModel ??
       (typeof fetchBytes === "function"
-        ? (url, format) => loadVrmModel(url, format, { fetchBytes })
+        ? (url, format, loadOptions) => loadVrmModel(url, format, { ...loadOptions, fetchBytes })
         : defaultVrmModelLoader);
+    this.inspectModel = options.inspectModel;
+    this.emitHostEvent = options.onEvent ?? createOptions.emitEvent ?? (() => {});
+    this.reportAdapterError = options.onError ?? createOptions.reportError ?? (() => {});
     this.viewportFactory = options.createViewport ?? defaultVrmViewportFactory;
     this.motion = options.motion ?? {};
     const budget = createOptions.transitionMs;
@@ -401,7 +552,10 @@ export class VrmAdapter implements StageAdapter {
     }
     this.viewport = viewport;
     this.mounted = true;
-    this.render(0);
+    this.bindViewport(viewport);
+    this.pushRender();
+    this.pushView(0);
+    this.draw(0);
   }
 
   update(state: AvatarStageState, dtMs: number): void {
@@ -435,7 +589,7 @@ export class VrmAdapter implements StageAdapter {
         this.warn(`vrm: model update failed: ${errorMessage(cause)}`);
       }
     }
-    this.render(dtSeconds);
+    this.draw(dtSeconds);
   }
 
   /** Mouth (viseme) channel: applied by the rig; never writes an emotion preset. */
@@ -450,20 +604,38 @@ export class VrmAdapter implements StageAdapter {
     if (this.destroyed) return;
     const token = ++this.loadToken;
     this.status = "loading";
+    this.retryingTextureShortage = false;
     try {
       const target = this.resolveTarget(manifest);
-      if (target.form === "b") {
-        await this.loadFormB(target, token);
-      } else {
-        await this.loadLook(target, token);
-      }
+      if (this.tryReuseLook(target)) return;
+      const prepared = await this.prepareTextureLoad(target);
+      if (this.destroyed || token !== this.loadToken) return;
+      const context: TextureLoadContext = {
+        target,
+        requestedQuality: prepared.quality,
+        budgetBytes: prepared.budgetBytes,
+        textures: prepared.textures,
+      };
+      this.textureContext = context;
+      const plan = planTextureQuality(context.textures, {
+        quality: context.requestedQuality,
+        budgetBytes: context.budgetBytes,
+      });
+      await this.loadTargetWithRetries(
+        target,
+        token,
+        context,
+        plan.cap,
+        plan.reason,
+        prepared.buffers,
+      );
     } catch (error) {
       if (token === this.loadToken && !this.destroyed) {
         // Never leave a bare body or a stale outfit on screen after a failed load:
         // drop the session and draw the cleared scene so no stale frame stays.
         this.clearSession();
         this.status = "failed";
-        this.render(0);
+        this.draw(0);
       }
       if (error instanceof VrmAdapterError) throw error;
       throw new VrmAdapterError("model_load_failed", errorMessage(error), { cause: error });
@@ -493,24 +665,60 @@ export class VrmAdapter implements StageAdapter {
   }
 
   /**
-   * The view transform belongs to the VRM renderer work (phase 7-1): the
-   * adapter reports `unsupported` instead of throwing, like the sheet adapter.
+   * Apply render settings without a remount (0.7.0): `{ render }` latest wins,
+   * `null` (like `{}`) returns to the built-in Soft look. Invalid fields are
+   * dropped with a warning and the rest applies; garments and the live root
+   * receive the style immediately.
    */
-  setView(_view: ViewTarget, _options: ViewApplyOptions = {}): ViewApplyResult {
+  setRender(action: SetRenderPayload): void {
+    if (this.destroyed) return;
+    const issues: RenderIssue[] = [];
+    const parsed = parseSetRenderPayload(action, issues);
+    if (!parsed) return;
+    for (const issue of issues) {
+      this.warn(`vrm: render ${issue.path}: ${issue.message}`);
+    }
+    this.renderSettings = resolveRenderSettings(parsed.render);
+    this.pushRender();
+    this.draw(0);
+  }
+
+  /**
+   * Answer the core view selection (D295, 0.9.0): `face` frames the head and
+   * shoulders (head ~60 % of the view height, upper part, centred); `body`,
+   * `null` or an empty name restore today's full-model 10 %-margin framing;
+   * other named manifest views use their geometry when it validates. An
+   * unknown or malformed view changes nothing and warns once (the deduped log
+   * keeps repeated identical unknowns to one warning).
+   */
+  setView(
+    view: ViewTarget | null,
+    options: ViewApplyOptions = {},
+  ): ViewApplyResult {
     if (this.destroyed) {
       return { ok: false, code: "destroyed", reason: "vrm adapter was destroyed" };
     }
-    return {
-      ok: false,
-      code: "unsupported",
-      reason: "the VRM view transform is part of the VRM renderer work (phase 7-1)",
-    };
+    const resolution = resolveVrmViewInput(view, this.sessionViewPresets());
+    if (!resolution.ok) {
+      this.warn(resolution.message);
+      return { ok: false, code: resolution.code, reason: resolution.reason };
+    }
+    this.viewRequest = resolution.request;
+    const durationMs =
+      typeof options.durationMs === "number" && Number.isFinite(options.durationMs)
+        ? Math.max(0, options.durationMs)
+        : 0;
+    this.pushView(durationMs);
+    this.draw(0);
+    return { ok: true, view: cloneViewPreset(resolution.view), applied: true };
   }
 
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
     this.status = "destroyed";
+    this.retryingTextureShortage = false;
+    this.textureContext = null;
     this.clearSession();
     try {
       this.viewport?.dispose();
@@ -544,7 +752,7 @@ export class VrmAdapter implements StageAdapter {
       safeDispose(removed.model);
     }
     this.applyGarmentHides(session);
-    this.render(0);
+    this.draw(0);
     return true;
   }
 
@@ -588,7 +796,7 @@ export class VrmAdapter implements StageAdapter {
         onIds.has(garment.id);
     }
     this.applyGarmentHides(session);
-    this.render(0);
+    this.draw(0);
   }
 
   /** The root node of the currently loaded model (null before the first load). */
@@ -621,6 +829,14 @@ export class VrmAdapter implements StageAdapter {
         expression: "neutral",
         blink: false,
       },
+      render: {
+        ...this.renderSettings,
+        outline: { ...this.renderSettings.outline },
+        shading: { ...this.renderSettings.shading },
+        light: { ...this.renderSettings.light },
+        tone: { ...this.renderSettings.tone },
+      },
+      textureQuality: this.textureDiagnostics(),
     };
   }
 
@@ -637,6 +853,7 @@ export class VrmAdapter implements StageAdapter {
     if (!parsed) {
       throw new VrmAdapterError("unsupported_document", "the document is not a VRM appearance");
     }
+    const raw = maybeRecord(input);
     return {
       form: parsed.form,
       appearanceId: parsed.appearanceId,
@@ -647,10 +864,266 @@ export class VrmAdapter implements StageAdapter {
       garments: parsed.garments,
       garmentsOff: parsed.garmentsOff,
       issues: parsed.issues,
+      renderRaw: raw?.render,
+      textureQualityRaw: raw?.textureQuality,
+      textureBudgetRaw: raw?.textureBudgetBytes,
     };
   }
 
-  private async loadLook(target: VrmTarget, token: number): Promise<void> {
+  /** Form S state switch on an already-loaded look: no model reload (6-2). */
+  private tryReuseLook(target: VrmTarget): boolean {
+    if (target.form === "b") return false;
+    const look = target.look;
+    const source = look?.source;
+    const existing = this.session;
+    if (
+      !look ||
+      !source ||
+      !existing ||
+      (existing.form !== "r" && existing.form !== "s") ||
+      existing.sourceUrl !== source.url
+    ) {
+      return false;
+    }
+    this.recordIssues(look.issues);
+    restoreVisibility(existing.authoredVisibility);
+    const hidden = this.applyLookVisibility(existing.root, look, target.state);
+    existing.form = target.form;
+    existing.appearanceId = target.appearanceId;
+    existing.manifest = look;
+    existing.state = target.state;
+    existing.libraryItemId = look.libraryItemId;
+    existing.hiddenNodes = hidden;
+    this.setDocumentRender(target.renderRaw);
+    this.status = "ready";
+    this.pushRender();
+    this.draw(0);
+    return true;
+  }
+
+  /**
+   * Read the model's texture sizes before any decode and resolve the quality
+   * and budget. The default loader fetches each model file once here and
+   * passes the bytes to parsing; an injected loader may supply `inspectModel`.
+   */
+  private async prepareTextureLoad(target: VrmTarget): Promise<{
+    quality: TextureQuality;
+    budgetBytes: number;
+    textures: TextureImageInfo[];
+    buffers: Map<string, ArrayBuffer> | null;
+  }> {
+    const parsedQuality = parseTextureQuality(target.textureQualityRaw);
+    if (parsedQuality.warning) this.warn(`vrm: ${parsedQuality.warning}`);
+    const budget = resolveTextureBudgetBytes(target.textureBudgetRaw);
+    if (budget.warning) this.warn(`vrm: ${budget.warning}`);
+
+    const sources = this.modelSourcesForTarget(target);
+    const textures: TextureImageInfo[] = [];
+    let buffers: Map<string, ArrayBuffer> | null = null;
+    if (this.usingDefaultLoader) {
+      buffers = await this.prefetchModelBuffers(sources);
+      for (const entry of sources) {
+        const buffer = buffers.get(entry.source.url);
+        if (buffer) textures.push(...parseGlbTextureImages(buffer));
+      }
+    } else if (this.inspectModel) {
+      for (const entry of sources) {
+        try {
+          const found = await this.inspectModel(entry.source.url, entry.source.format);
+          if (!Array.isArray(found)) continue;
+          for (const item of found) {
+            if (
+              !item ||
+              typeof item.width !== "number" ||
+              typeof item.height !== "number" ||
+              !Number.isFinite(item.width) ||
+              !Number.isFinite(item.height) ||
+              item.width <= 0 ||
+              item.height <= 0
+            ) {
+              continue;
+            }
+            textures.push({
+              ...item,
+              name: typeof item.name === "string" ? item.name : "",
+            });
+          }
+        } catch (cause) {
+          this.warn(
+            `vrm: texture inspection failed for ${entry.source.url}: ${errorMessage(cause)}`,
+          );
+        }
+      }
+    }
+    return {
+      quality: parsedQuality.quality,
+      budgetBytes: budget.budgetBytes,
+      textures,
+      buffers,
+    };
+  }
+
+  private modelSourcesForTarget(target: VrmTarget): ModelSourceEntry[] {
+    const entries: ModelSourceEntry[] = [];
+    if (target.form === "b") {
+      const bodySource = target.body?.source;
+      if (bodySource) {
+        entries.push({ source: bodySource, label: "body", errorCode: "model_load_failed" });
+      }
+      for (const garment of [...target.garments, ...target.garmentsOff]) {
+        const source = garment.source;
+        if (!source) continue;
+        entries.push({
+          source,
+          label: `garment ${garment.libraryItemId ?? source.url}`,
+          errorCode: "garment_load_failed",
+        });
+      }
+      return entries;
+    }
+    const source = target.look?.source;
+    if (source) entries.push({ source, label: "look", errorCode: "model_load_failed" });
+    return entries;
+  }
+
+  private async prefetchModelBuffers(
+    sources: readonly ModelSourceEntry[],
+  ): Promise<Map<string, ArrayBuffer>> {
+    const buffers = new Map<string, ArrayBuffer>();
+    for (const entry of sources) {
+      if (buffers.has(entry.source.url)) continue;
+      try {
+        buffers.set(entry.source.url, await this.fetchModelBuffer(entry.source.url));
+      } catch (cause) {
+        throw new VrmAdapterError(
+          entry.errorCode,
+          `failed to load the ${entry.label} model: ${entry.source.url}`,
+          { cause },
+        );
+      }
+    }
+    return buffers;
+  }
+
+  private async fetchModelBuffer(url: string): Promise<ArrayBuffer> {
+    const fetchBytes = this.fetchBytes;
+    if (typeof fetchBytes === "function") {
+      let response: Response;
+      try {
+        response = await fetchBytes(url);
+      } catch (cause) {
+        throw new VrmRuntimeLoadError(`failed to load the model: ${url}`, { cause });
+      }
+      if (!response || response.ok !== true) {
+        throw new VrmRuntimeLoadError(
+          `failed to load the model: ${url} (status ${response?.status ?? "unknown"})`,
+        );
+      }
+      try {
+        return await response.arrayBuffer();
+      } catch (cause) {
+        throw new VrmRuntimeLoadError(`failed to load the model: ${url}`, { cause });
+      }
+    }
+    const fetchFn = (globalThis as { fetch?: typeof fetch }).fetch;
+    if (typeof fetchFn !== "function") {
+      throw new VrmRuntimeLoadError(`failed to load the model: ${url}`);
+    }
+    let response: Response;
+    try {
+      response = await fetchFn(url);
+    } catch (cause) {
+      throw new VrmRuntimeLoadError(`failed to load the model: ${url}`, { cause });
+    }
+    if (!response || response.ok !== true) {
+      throw new VrmRuntimeLoadError(
+        `failed to load the model: ${url} (status ${response?.status ?? "unknown"})`,
+      );
+    }
+    try {
+      return await response.arrayBuffer();
+    } catch (cause) {
+      throw new VrmRuntimeLoadError(`failed to load the model: ${url}`, { cause });
+    }
+  }
+
+  private async loadTargetWithRetries(
+    target: VrmTarget,
+    token: number,
+    context: TextureLoadContext,
+    initialCap: number,
+    initialReason: TextureQualityReason,
+    initialBuffers: Map<string, ArrayBuffer> | null,
+  ): Promise<void> {
+    let cap = initialCap;
+    let reason: TextureQualityReason = initialReason;
+    let buffers = initialBuffers;
+    while (true) {
+      try {
+        if (this.usingDefaultLoader && !buffers) {
+          buffers = await this.prefetchModelBuffers(this.modelSourcesForTarget(target));
+        }
+        const loaded = await this.loadTargetAtCap(target, token, cap, buffers);
+        if (!loaded || this.destroyed || token !== this.loadToken) {
+          buffers?.clear();
+          return;
+        }
+        this.status = "ready";
+        this.textureCap = cap;
+        this.textureReason = reason;
+        this.pushRender();
+        this.draw(0, true);
+        this.emitTextureNotice(context, cap, reason);
+        buffers?.clear();
+        return;
+      } catch (error) {
+        if (this.destroyed || token !== this.loadToken) throw error;
+        if (isGraphicsMemoryError(error)) {
+          const next = nextTextureCap(cap);
+          if (next === null) {
+            const memoryError = new VrmAdapterError(
+              "texture_memory_exhausted",
+              `texture memory exhausted at the ${cap}px floor: ${textureErrorText(error)}`,
+              { cause: error },
+            );
+            this.warn(`vrm: texture memory exhausted at ${cap}px`);
+            this.notifyAdapterError(memoryError);
+            throw memoryError;
+          }
+          this.warn(`vrm: texture memory shortage at ${cap}px; stepping down to ${next}px`);
+          reason = "shortage";
+          cap = next;
+          buffers?.clear();
+          buffers = null;
+          this.clearSession();
+          try {
+            this.viewport?.render(null, 0);
+          } catch {
+            // the old context may be gone; the retry will draw anew
+          }
+          continue;
+        }
+        throw error;
+      }
+    }
+  }
+
+  private async loadTargetAtCap(
+    target: VrmTarget,
+    token: number,
+    cap: number,
+    buffers: Map<string, ArrayBuffer> | null,
+  ): Promise<boolean> {
+    if (target.form === "b") return this.loadFormBAtCap(target, token, cap, buffers);
+    return this.loadLookAtCap(target, token, cap, buffers);
+  }
+
+  private async loadLookAtCap(
+    target: VrmTarget,
+    token: number,
+    cap: number,
+    buffers: Map<string, ArrayBuffer> | null,
+  ): Promise<boolean> {
     const look = target.look;
     if (!look) {
       throw new VrmAdapterError("unsupported_document", "the document has no look");
@@ -660,33 +1133,16 @@ export class VrmAdapter implements StageAdapter {
     if (!source) {
       throw new VrmAdapterError("missing_source", "the look has no model asset");
     }
-
-    // Form S state switch on the already-loaded look: re-apply visibility
-    // without reloading the model (6-2: switching outfits switches node
-    // visibility without a remount of the model).
-    const existing = this.session;
-    if (
-      existing &&
-      (existing.form === "r" || existing.form === "s") &&
-      existing.sourceUrl === source.url
-    ) {
-      restoreVisibility(existing.authoredVisibility);
-      const hidden = this.applyLookVisibility(existing.root, look, target.state);
-      existing.form = target.form;
-      existing.appearanceId = target.appearanceId;
-      existing.manifest = look;
-      existing.state = target.state;
-      existing.libraryItemId = look.libraryItemId;
-      existing.hiddenNodes = hidden;
-      this.status = "ready";
-      this.render(0);
-      return;
-    }
-
-    const model = await this.loadModelOrThrow(source, "model_load_failed", "look");
+    const model = await this.loadModelOrThrow(
+      source,
+      "model_load_failed",
+      "look",
+      cap,
+      buffers?.get(source.url),
+    );
     if (this.destroyed || token !== this.loadToken) {
       safeDispose(model);
-      return;
+      return false;
     }
     const authoredVisibility = snapshotVisibility(model.root);
     const hidden = this.applyLookVisibility(model.root, look, target.state);
@@ -704,11 +1160,16 @@ export class VrmAdapter implements StageAdapter {
       authoredVisibility,
       rig: null,
     });
-    this.status = "ready";
-    this.render(0);
+    this.setDocumentRender(target.renderRaw);
+    return true;
   }
 
-  private async loadFormB(target: VrmTarget, token: number): Promise<void> {
+  private async loadFormBAtCap(
+    target: VrmTarget,
+    token: number,
+    cap: number,
+    buffers: Map<string, ArrayBuffer> | null,
+  ): Promise<boolean> {
     const body = target.body;
     if (!body) {
       throw new VrmAdapterError("unsupported_document", "the document has no body");
@@ -719,10 +1180,16 @@ export class VrmAdapter implements StageAdapter {
       throw new VrmAdapterError("missing_source", "the body has no model asset");
     }
 
-    const bodyModel = await this.loadModelOrThrow(bodySource, "model_load_failed", "body");
+    const bodyModel = await this.loadModelOrThrow(
+      bodySource,
+      "model_load_failed",
+      "body",
+      cap,
+      buffers?.get(bodySource.url),
+    );
     if (this.destroyed || token !== this.loadToken) {
       safeDispose(bodyModel);
-      return;
+      return false;
     }
 
     const bodySkeleton = findSkeleton(bodyModel.root);
@@ -748,6 +1215,8 @@ export class VrmAdapter implements StageAdapter {
           garmentSource,
           "garment_load_failed",
           `garment ${label}`,
+          cap,
+          buffers?.get(garmentSource.url),
         );
         if (this.destroyed || token !== this.loadToken) {
           safeDispose(garmentModel);
@@ -808,18 +1277,23 @@ export class VrmAdapter implements StageAdapter {
     };
     this.applyGarmentHides(session);
     this.replaceSession(session);
-    this.status = "ready";
-    this.render(0);
+    this.setDocumentRender(target.renderRaw);
+    return true;
   }
 
   private async loadModelOrThrow(
     source: VrmModelSource,
     code: "model_load_failed" | "garment_load_failed",
     what: string,
+    textureCap: number,
+    buffer?: ArrayBuffer,
   ): Promise<LoadedVrmModel> {
     this.modelLoads += 1;
     try {
-      const model = await this.loadModel(source.url, source.format);
+      const model = await this.loadModel(source.url, source.format, {
+        textureCap,
+        ...(buffer !== undefined ? { buffer } : {}),
+      });
       if (!model || !model.root) {
         throw new Error("the loader returned no model root");
       }
@@ -829,6 +1303,178 @@ export class VrmAdapter implements StageAdapter {
         cause,
       });
     }
+  }
+
+  private emitTextureNotice(
+    context: TextureLoadContext,
+    cap: number,
+    reason: TextureQualityReason,
+  ): void {
+    const notice = buildTextureQualityNotice(
+      context.textures,
+      context.requestedQuality,
+      cap,
+      reason,
+    );
+    if (notice.shrunk > 0 || reason === "shortage") {
+      try {
+        this.emitHostEvent({ type: "texture_quality", payload: notice });
+      } catch {
+        // a host callback must not fail the load
+      }
+    }
+  }
+
+  private notifyAdapterError(error: unknown): void {
+    try {
+      this.reportAdapterError(error);
+    } catch {
+      // a host callback must not throw into the adapter
+    }
+  }
+
+  private textureDiagnostics(): VrmTextureQualityDiagnostics | null {
+    const context = this.textureContext;
+    const cap = this.textureCap;
+    if (!context || cap === null) return null;
+    return {
+      quality: context.requestedQuality,
+      cap,
+      shrunk: countShrunkTextures(context.textures, cap),
+      estimatedBytes: estimateTextureBytes(context.textures, cap),
+      originalEstimatedBytes: estimateTextureBytes(context.textures),
+      budgetBytes: context.budgetBytes,
+      reason: this.textureReason ?? "auto",
+    };
+  }
+
+  private bindViewport(viewport: VrmViewport): void {
+    try {
+      viewport.onGraphicsMemoryError?.((error) => this.handleGraphicsMemoryShortage(error));
+    } catch {
+      // a host-provided viewport without the hook: only sync draw errors apply
+    }
+    try {
+      viewport.onWarning?.((message) => this.warn(message));
+    } catch {
+      // a host-provided viewport without the hook: warnings stay adapter-local
+    }
+  }
+
+  /**
+   * Step down one texture level and reload when drawing reports a lost context
+   * or graphics out-of-memory. At the 256 px floor it stops and reports
+   * `texture_memory_exhausted`.
+   */
+  private handleGraphicsMemoryShortage(cause: unknown): void {
+    if (this.destroyed || this.retryingTextureShortage) return;
+    if (this.status !== "ready" || !this.session) return;
+    const context = this.textureContext;
+    const currentCap = this.textureCap;
+    if (!context || currentCap === null) return;
+    const next = nextTextureCap(currentCap);
+    if (next === null) {
+      this.failTextureMemory(currentCap, cause);
+      return;
+    }
+    this.retryingTextureShortage = true;
+    void this.retryAtLowerCap(context, currentCap, next).finally(() => {
+      this.retryingTextureShortage = false;
+    });
+  }
+
+  private async retryAtLowerCap(
+    context: TextureLoadContext,
+    previousCap: number,
+    startCap: number,
+  ): Promise<void> {
+    const target = context.target;
+    const token = ++this.loadToken;
+    this.status = "loading";
+    this.clearSession();
+    try {
+      this.viewport?.render(null, 0);
+    } catch {
+      // the lost context may reject the empty draw
+    }
+    this.warn(
+      `vrm: graphics memory shortage at ${previousCap}px; stepping down to ${startCap}px`,
+    );
+    let cap = startCap;
+    let buffers: Map<string, ArrayBuffer> | null = null;
+    while (true) {
+      if (this.destroyed || token !== this.loadToken) return;
+      try {
+        if (this.usingDefaultLoader && !buffers) {
+          buffers = await this.prefetchModelBuffers(this.modelSourcesForTarget(target));
+        }
+        const loaded = await this.loadTargetAtCap(target, token, cap, buffers);
+        if (!loaded || this.destroyed || token !== this.loadToken) {
+          buffers?.clear();
+          return;
+        }
+        this.status = "ready";
+        this.textureCap = cap;
+        this.textureReason = "shortage";
+        this.pushRender();
+        this.draw(0, true);
+        this.emitTextureNotice(context, cap, "shortage");
+        buffers?.clear();
+        return;
+      } catch (error) {
+        if (this.destroyed || token !== this.loadToken) return;
+        if (isGraphicsMemoryError(error)) {
+          const next = nextTextureCap(cap);
+          if (next === null) {
+            this.failTextureMemory(cap, error);
+            return;
+          }
+          this.warn(`vrm: texture memory shortage at ${cap}px; stepping down to ${next}px`);
+          cap = next;
+          buffers?.clear();
+          buffers = null;
+          this.clearSession();
+          try {
+            this.viewport?.render(null, 0);
+          } catch {
+            // context still lost; the next attempt will draw anew
+          }
+          continue;
+        }
+        const failure =
+          error instanceof VrmAdapterError
+            ? error
+            : new VrmAdapterError("model_load_failed", errorMessage(error), { cause: error });
+        this.clearSession();
+        this.status = "failed";
+        try {
+          this.viewport?.render(null, 0);
+        } catch {
+          // ignore
+        }
+        this.warn(`vrm: texture reload failed: ${failure.message}`);
+        this.notifyAdapterError(failure);
+        return;
+      }
+    }
+  }
+
+  private failTextureMemory(cap: number, cause: unknown): void {
+    const error = new VrmAdapterError(
+      "texture_memory_exhausted",
+      `texture memory exhausted at the ${cap}px floor: ${textureErrorText(cause)}`,
+      { cause },
+    );
+    this.status = "failed";
+    this.clearSession();
+    this.textureCap = cap;
+    try {
+      this.viewport?.render(null, 0);
+    } catch {
+      // context is gone; nothing to draw
+    }
+    this.warn(`vrm: texture memory exhausted at ${cap}px`);
+    this.notifyAdapterError(error);
   }
 
   // -------------------------------------------------------------------------
@@ -929,11 +1575,90 @@ export class VrmAdapter implements StageAdapter {
     return rig;
   }
 
-  private render(dtSeconds: number): void {
+  /**
+   * Validate and remember `document.render` at mount (0.7.0). Absent/null is
+   * the built-in default (Soft, today's look); invalid fields are dropped with
+   * a warning and the rest applies.
+   */
+  private setDocumentRender(raw: unknown): void {
+    if (raw === undefined || raw === null) {
+      this.renderSettings = resolveRenderSettings(null);
+      return;
+    }
+    const result = validateRenderSettings(raw);
+    for (const issue of result.issues) {
+      this.warn(`vrm: render ${issue.path}: ${issue.message}`);
+    }
+    this.renderSettings = resolveRenderSettings(result.settings);
+  }
+
+  /** Hand the current resolved render settings to the viewport (if it takes them). */
+  private pushRender(): void {
     if (!this.viewport) return;
     try {
-      this.viewport.render(this.session?.root ?? null, dtSeconds);
+      this.viewport.setRender?.(this.renderSettings);
     } catch (cause) {
+      this.warn(`vrm: render settings failed: ${errorMessage(cause)}`);
+    }
+  }
+
+  /** Hand the current view request to the viewport (if it takes one). */
+  private pushView(durationMs: number): void {
+    if (!this.viewport) return;
+    try {
+      this.viewport.setView?.(this.viewRequest, { durationMs });
+    } catch (cause) {
+      this.warn(`vrm: view failed: ${errorMessage(cause)}`);
+    }
+  }
+
+  /** The loaded VRM's head bone (normalized first, then raw, then a `head` node). */
+  private headBoneForSession(): VrmBoneNodeLike | null {
+    const session = this.session;
+    if (!session) return null;
+    const humanoid = session.primary.vrm?.humanoid;
+    if (humanoid) {
+      try {
+        const normalized = humanoid.getNormalizedBoneNode?.("head");
+        if (normalized) return normalized;
+        const raw = humanoid.getRawBoneNode?.("head");
+        if (raw) return raw;
+      } catch {
+        // a partial humanoid: fall through to the node-name fallback
+      }
+    }
+    let found: VrmNodeLike | null = null;
+    walkNodes(session.root, (node) => {
+      if (found) return;
+      if (typeof node.name === "string" && node.name.toLowerCase() === "head") {
+        found = node;
+      }
+    });
+    return (found as unknown as VrmBoneNodeLike | null) ?? null;
+  }
+
+  /** Resolve manifest-declared views for direct `setView` names (D295). */
+  private sessionViewPresets(): ViewPresets {
+    const raw = this.session?.manifest.raw;
+    if (raw === undefined || raw === null) return resolveViewPresets();
+    const fields = viewFieldsFromRaw(raw);
+    return resolveViewPresets(fields.views, fields.anchors);
+  }
+
+  private draw(dtSeconds: number, throwOnMemory = false): void {
+    if (!this.viewport) return;
+    try {
+      this.viewport.render(
+        this.session?.root ?? null,
+        dtSeconds,
+        this.headBoneForSession(),
+      );
+    } catch (cause) {
+      if (isGraphicsMemoryError(cause)) {
+        if (throwOnMemory) throw cause;
+        this.handleGraphicsMemoryShortage(cause);
+        return;
+      }
       this.warn(`vrm: render failed: ${errorMessage(cause)}`);
     }
   }

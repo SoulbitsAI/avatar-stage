@@ -282,3 +282,82 @@ describe("parseVrmAppearance", () => {
     expect(vrmAppearanceRefusal(resolvedLook({ id: "look-vrm", variant: "vrm" }))).toBeNull();
   });
 });
+
+describe("manifest.render (0.7.0)", () => {
+  it("is null when absent or null", () => {
+    expect(parseVrmManifest({ manifest: {} }).render).toBeNull();
+    expect(parseVrmManifest({ manifest: { render: null } }).render).toBeNull();
+  });
+
+  it("parses a valid render object (and a JSON string) with no issues", () => {
+    const assets = [modelAsset("m", "/api/avatar/assets/m")];
+    const manifest = parseVrmManifest({
+      variant: "vrm",
+      assets,
+      manifest: {
+        render: {
+          style: "toon",
+          outline: { width: 0.4, color: "#AABBCC" },
+          shading: { softness: 0.2, depth: 0.7, tint: "#112233", rim: 0.5 },
+          light: { direction: "left", color: "#FFEEDD", strength: 1.2, ambient: 0.8 },
+          tone: { exposure: 1.1, mode: "agx" },
+          unknown: true,
+        },
+      },
+    });
+    expect(manifest.render).toEqual({
+      style: "toon",
+      outline: { width: 0.4, color: "#aabbcc" },
+      shading: { softness: 0.2, depth: 0.7, tint: "#112233", rim: 0.5 },
+      light: { direction: "left", color: "#ffeedd", strength: 1.2, ambient: 0.8 },
+      tone: { exposure: 1.1, mode: "agx" },
+    });
+    expect(manifest.issues).toEqual([]);
+
+    const fromString = parseVrmManifest({
+      variant: "vrm",
+      assets,
+      manifest: JSON.stringify({ render: { style: "toon" } }),
+    });
+    expect(fromString.render).toEqual({ style: "toon" });
+    expect(fromString.issues).toEqual([]);
+  });
+
+  it("drops invalid fields with malformed_render issues and keeps the rest", () => {
+    const manifest = parseVrmManifest({
+      variant: "vrm",
+      assets: [modelAsset("m", "/api/avatar/assets/m")],
+      manifest: {
+        render: {
+          style: "toon",
+          outline: { width: 3, color: "purple" },
+          light: { direction: "up" },
+        },
+      },
+    });
+    expect(manifest.render).toEqual({ style: "toon" });
+    const renderIssues = manifest.issues.filter((issue) => issue.code === "malformed_render");
+    expect(renderIssues.map((issue) => issue.path)).toEqual([
+      "render.outline.width",
+      "render.outline.color",
+      "render.light.direction",
+    ]);
+    expect(renderIssues.every((issue) => issue.severity === "warning")).toBe(true);
+  });
+
+  it("warns malformed_render for a non-object render", () => {
+    const manifest = parseVrmManifest({
+      variant: "vrm",
+      assets: [modelAsset("m", "/api/avatar/assets/m")],
+      manifest: { render: "toon" },
+    });
+    expect(manifest.render).toBeNull();
+    expect(manifest.issues).toEqual([
+      expect.objectContaining({
+        code: "malformed_render",
+        path: "render",
+        severity: "warning",
+      }),
+    ]);
+  });
+});

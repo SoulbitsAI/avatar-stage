@@ -48,6 +48,7 @@ import {
   type SheetPlayerSnapshot,
   type SheetSurfaceFactory,
 } from "./player.js";
+import type { SetRenderPayload } from "../../events.js";
 import type { AvatarStageState } from "../../reducer.js";
 import type { Viseme } from "../../viseme.js";
 import type { ViewApplyOptions, ViewApplyResult, ViewTarget } from "../../view.js";
@@ -206,6 +207,14 @@ export class SheetAdapter implements StageAdapter {
   /** The sheet has no mouth channel: clips carry their own baked animation. */
   setSpeaking(_viseme: Viseme | null, _amplitude: number): void {
     this.player.setSpeaking();
+  }
+
+  /**
+   * Render settings (0.7.0) belong to the VRM renderer; a sheet look ignores
+   * `render` and answers `setRender` without an error.
+   */
+  setRender(_action: SetRenderPayload): void {
+    // no-op for 2D sheets
   }
 
   /**

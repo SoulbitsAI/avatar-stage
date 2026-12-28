@@ -19,6 +19,7 @@ import {
   STAGE_LOCAL_EVENT_TYPE,
   parseSetBlinkPayload,
   parseSetGarmentsPayload,
+  parseSetRenderPayload,
   type AvatarStateSnapshot,
   type CharacterAppearanceSync,
   type CharacterExpressionPayload,
@@ -56,6 +57,7 @@ export type StageWarningCode =
   | "unknown_viseme"
   | "unknown_view"
   | "invalid_view"
+  | "invalid_render"
   | "unhandled_event";
 
 /** One warning. `count` is intentionally absent: dedupe keeps replay idempotent. */
@@ -607,6 +609,28 @@ export function reduce(state: AvatarStageState, event: StageEvent): AvatarStageS
         return warn(state, "unhandled_event", "setBlink without a valid payload", at);
       }
       return { ...state, lastEventAt: at };
+    }
+
+    case STAGE_LOCAL_EVENT_TYPE.SET_RENDER: {
+      // Render settings apply to the mounted adapter without a remount. The
+      // reducer validates the payload; a malformed payload is an
+      // `unhandled_event` warning, a field of the wrong type/range is dropped
+      // with an `invalid_render` warning and the rest still applies.
+      const issues: Array<{ path: string; message: string }> = [];
+      const action = parseSetRenderPayload(event.payload, issues);
+      if (!action) {
+        return warn(state, "unhandled_event", "setRender without a valid payload", at);
+      }
+      let warnings = state.warnings;
+      for (const issue of issues) {
+        warnings = addWarning(
+          warnings,
+          "invalid_render",
+          `${issue.path}: ${issue.message}`,
+          at,
+        );
+      }
+      return { ...state, warnings, lastEventAt: at };
     }
 
     default: {

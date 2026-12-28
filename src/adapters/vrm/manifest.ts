@@ -46,6 +46,10 @@ import {
   parseAppearanceDocument,
   type AppearanceDocument,
 } from "../../document.js";
+import {
+  validateRenderSettings,
+  type RenderSettings,
+} from "../../render.js";
 import type { VrmModelFormat } from "./runtime.js";
 
 /** Variant id this adapter renders. */
@@ -88,7 +92,8 @@ export type VrmManifestIssueCode =
   | "malformed_outfit_state"
   | "malformed_armature"
   | "malformed_hides"
-  | "malformed_attach";
+  | "malformed_attach"
+  | "malformed_render";
 
 /** One structured parse/validation note. */
 export interface VrmManifestIssue {
@@ -124,6 +129,12 @@ export interface VrmManifest {
   attach: string | null;
   /** Garment node names hidden while this garment is worn. */
   hides: string[];
+  /**
+   * Authored render settings (`manifest.render`, 0.7.0): the body's in form B,
+   * the look's own in forms R/S. `null` when absent (or null); invalid fields
+   * are dropped with `malformed_render` issues.
+   */
+  render: RenderSettings | null;
   /** Structured parse/validation notes (never thrown). */
   issues: VrmManifestIssue[];
   /** The untouched input document, for diagnostics/forward compatibility. */
@@ -330,6 +341,7 @@ const AUTHORED_KEYS = [
   "visemes",
   "stances",
   "idleMotions",
+  "render",
 ] as const;
 
 function findAuthoredDocument(source: unknown): { doc: Record<string, unknown>; found: boolean } {
@@ -432,6 +444,33 @@ function collectHides(raw: unknown, issues: VrmManifestIssue[]): string[] {
   return names;
 }
 
+function collectRender(
+  value: unknown,
+  issues: VrmManifestIssue[],
+): RenderSettings | null {
+  if (value === undefined || value === null) return null;
+  const decoded = maybeJson(value);
+  if (!isRecord(decoded)) {
+    issues.push({
+      code: "malformed_render",
+      severity: "warning",
+      path: "render",
+      message: "render is not an object; ignored",
+    });
+    return null;
+  }
+  const result = validateRenderSettings(decoded);
+  for (const issue of result.issues) {
+    issues.push({
+      code: "malformed_render",
+      severity: "warning",
+      path: issue.path === "render" ? "render" : `render.${issue.path}`,
+      message: issue.message,
+    });
+  }
+  return result.settings;
+}
+
 /**
  * The form S default state: the `"default"` key of `outfit_states` when it
  * exists; otherwise `null` — no state applied, every node keeps its authored
@@ -505,6 +544,7 @@ export function parseVrmManifest(
   }
 
   const hides = collectHides(doc.hides, issues);
+  const render = collectRender(doc.render, issues);
 
   return {
     id: asString(raw.id) ?? null,
@@ -516,6 +556,7 @@ export function parseVrmManifest(
     armature,
     attach,
     hides,
+    render,
     issues,
     raw: source,
   };

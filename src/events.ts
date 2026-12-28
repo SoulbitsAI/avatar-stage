@@ -25,6 +25,8 @@
 /** Bridge protocol version carried by every bridge envelope (`{v: 1}`). */
 export const BRIDGE_ENVELOPE_VERSION = 1 as const;
 
+import type { RenderIssue, RenderSettings } from "./render.js";
+import { validateRenderSettings } from "./render.js";
 import type { ViewPreset } from "./view.js";
 
 /**
@@ -83,6 +85,8 @@ export const STAGE_LOCAL_EVENT_TYPE = {
   SET_GARMENTS: "setGarments",
   /** Host blink switch: enables or disables the stage blink scheduler (0.6.0). */
   SET_BLINK: "setBlink",
+  /** Host render settings: style, outline, shading, light and tone (0.7.0). */
+  SET_RENDER: "setRender",
 } as const;
 
 export type StageLocalEventType =
@@ -475,6 +479,22 @@ export interface SetBlinkEvent extends StageEventBase {
   payload: SetBlinkPayload;
 }
 
+/**
+ * The host render settings action (0.7.0): `{ render: RenderSettings | null }`.
+ * Latest wins, no remount; `null` (like `{}` or absent) means the built-in
+ * defaults (today's Soft look). The host merges authored settings with the
+ * user's choices and sends the result; the stage only applies.
+ */
+export interface SetRenderPayload {
+  render: RenderSettings | null;
+}
+
+/** `setRender` (host, stage-local): apply render settings to the mounted adapter. */
+export interface SetRenderEvent extends StageEventBase {
+  type: "setRender";
+  payload: SetRenderPayload;
+}
+
 /** Every event the stage reducer consumes or the stage emits toward the engine. */
 export type StageEvent =
   | AiExpressionUpdateEvent
@@ -492,7 +512,8 @@ export type StageEvent =
   | HostPlaybackEvent
   | ViewChangeEvent
   | SetGarmentsEvent
-  | SetBlinkEvent;
+  | SetBlinkEvent
+  | SetRenderEvent;
 
 export type StageEventType = StageEvent["type"];
 
@@ -518,7 +539,29 @@ export const STAGE_EVENT_TYPES: readonly StageEventType[] = [
   STAGE_LOCAL_EVENT_TYPE.VIEW_CHANGE,
   STAGE_LOCAL_EVENT_TYPE.SET_GARMENTS,
   STAGE_LOCAL_EVENT_TYPE.SET_BLINK,
+  STAGE_LOCAL_EVENT_TYPE.SET_RENDER,
 ];
+
+/**
+ * Validate a `setRender` action payload: an object carrying `render`, which is
+ * `null` or a render-settings object. `null` means a malformed payload (the
+ * reducer warns `unhandled_event`); fields of the wrong type or outside range
+ * inside `render` are dropped and reported through `issues` (when given), and
+ * the rest applies.
+ */
+export function parseSetRenderPayload(
+  value: unknown,
+  issues?: RenderIssue[],
+): SetRenderPayload | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const record = value as { render?: unknown };
+  if (!Object.prototype.hasOwnProperty.call(record, "render")) return null;
+  if (record.render === null) return { render: null };
+  if (typeof record.render !== "object" || Array.isArray(record.render)) return null;
+  const result = validateRenderSettings(record.render);
+  if (issues) issues.push(...result.issues);
+  return { render: result.settings };
+}
 
 /** Validate a `setBlink` action payload: `{ enabled: boolean }`, else `null`. */
 export function parseSetBlinkPayload(value: unknown): SetBlinkPayload | null {

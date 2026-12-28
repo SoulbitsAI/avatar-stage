@@ -63,7 +63,11 @@ import {
   type TransitionOptions,
 } from "../../adapter.js";
 import { BlinkScheduler } from "../../blink.js";
-import { parseSetBlinkPayload, type SetBlinkPayload } from "../../events.js";
+import {
+  parseSetBlinkPayload,
+  type SetBlinkPayload,
+  type SetRenderPayload,
+} from "../../events.js";
 import type { AvatarStageState } from "../../reducer.js";
 import type { Viseme } from "../../viseme.js";
 import {
@@ -406,6 +410,14 @@ export class RiveAdapter implements StageAdapter {
     const parsed = parseSetBlinkPayload(action);
     if (!parsed) return;
     this.blinkScheduler.setEnabled(parsed.enabled);
+  }
+
+  /**
+   * Render settings (0.7.0) belong to the VRM renderer; a Rive look ignores
+   * `render` and answers `setRender` without an error.
+   */
+  setRender(_action: SetRenderPayload): void {
+    // no-op for the 2D rig
   }
 
   /**

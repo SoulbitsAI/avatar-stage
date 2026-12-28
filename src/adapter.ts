@@ -18,8 +18,9 @@
  */
 
 import type { AppearanceDocument } from "./document.js";
-import type { SetBlinkPayload, SetGarmentsPayload } from "./events.js";
+import type { SetBlinkPayload, SetGarmentsPayload, SetRenderPayload } from "./events.js";
 import type { AvatarStageState } from "./reducer.js";
+import type { StageHostEvent } from "./texture.js";
 import type { Viseme } from "./viseme.js";
 import type {
   ViewApplyOptions,
@@ -142,6 +143,17 @@ export interface AdapterCreateOptions {
   now: () => number;
   /** Variant-owned options passed through verbatim from `createStage`. */
   options?: Record<string, unknown>;
+  /**
+   * Host-directed stage event sink (0.8.0): adapters may report notices such
+   * as `texture_quality` here; the stage forwards them to `onEvent`.
+   */
+  emitEvent?: (event: StageHostEvent) => void;
+  /**
+   * Adapter error sink (0.8.0): asynchronous adapter failures (for example
+   * `texture_memory_exhausted`) are reported here; the stage forwards them to
+   * `onError`.
+   */
+  reportError?: (error: unknown) => void;
 }
 
 /**
@@ -193,6 +205,14 @@ export interface StageAdapter {
    * expression, visemes, stance and idle are untouched.
    */
   setBlink?(action: SetBlinkPayload): void;
+
+  /**
+   * Apply render settings to the mounted appearance without a remount (0.7.0):
+   * `{ render: RenderSettings | null }`, latest wins. `null` (like `{}` or
+   * absent) means the built-in Soft look. Adapters without rendering settings
+   * (Rive, sheet) ignore it and never throw.
+   */
+  setRender?(action: SetRenderPayload): void;
 
   /**
    * Apply the view transform (0.2.0): a named manifest view (`"face"`,

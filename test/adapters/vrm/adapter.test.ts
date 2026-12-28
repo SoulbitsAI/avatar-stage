@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import type { AppearanceManifest, StageMountTarget } from "../../../src/adapter.js";
+import { DEFAULT_RENDER_SETTINGS } from "../../../src/render.js";
 import { createInitialState } from "../../../src/reducer.js";
 import {
   VrmAdapter,
@@ -522,9 +523,13 @@ describe("VrmAdapter — lifecycle", () => {
     expect(loader.calls).toHaveLength(1);
   });
 
-  it("reports setView as unsupported (the VRM renderer work is phase 7-1)", () => {
+  it("answers setView before mount and reports destroyed after destroy", () => {
     const { adapter } = makeAdapter();
-    expect(adapter.setView("face")).toMatchObject({ ok: false, code: "unsupported" });
+    expect(adapter.setView("face")).toMatchObject({
+      ok: true,
+      view: { center: [0.5, 0.22], scale: 2 },
+      applied: true,
+    });
     adapter.destroy();
     expect(adapter.setView("face")).toMatchObject({ ok: false, code: "destroyed" });
   });
@@ -1120,3 +1125,308 @@ describe("VrmAdapter — blink switch (0.6.0)", () => {
   });
 });
 
+
+describe("VrmAdapter ? Face / Body view (D295, 0.9.0)", () => {
+  async function mountedOutfit() {
+    const { adapter, loader, viewport, log } = makeAdapter();
+    const body = bodyRoot();
+    const top = garmentRoot();
+    const humanoid = new FakeHumanoid(["head"], { head: [0, 1.4, -0.015] });
+    loader.add("/api/avatar/assets/body-1-model", {
+      root: body.root,
+      vrm: { scene: body.root, humanoid },
+    });
+    loader.add("/api/avatar/assets/garment-top-model", { root: top.root });
+    const doc = bodyDocument({
+      body: bodyLook(),
+      garments: [garmentLook({ id: "garment-top" })],
+    });
+    await adapter.loadAppearance(asManifest(doc));
+    await adapter.mount(TARGET, STATE);
+    return { adapter, loader, viewport, log, body, top, humanoid };
+  }
+
+  it("answers face, body and a cleared view without a remount and keeps the view across a garment switch", async () => {
+    const { adapter, viewport, humanoid } = await mountedOutfit();
+    const loads = adapter.getDiagnostics().modelLoads;
+    expect(viewport.viewRequests.at(-1)?.view).toEqual({ kind: "body" });
+
+    const face = adapter.setView("face", { durationMs: 500 });
+    expect(face).toEqual({
+      ok: true,
+      view: { center: [0.5, 0.22], scale: 2 },
+      applied: true,
+    });
+    expect(viewport.viewRequests.at(-1)).toEqual({
+      view: { kind: "face" },
+      durationMs: 500,
+    });
+    // The runtime receives the loaded VRM's head bone for the Face view.
+    expect(viewport.renderHeads.at(-1)).toBe(humanoid.bone("head"));
+    expect(adapter.getDiagnostics().modelLoads).toBe(loads);
+
+    // A garment switch keeps the chosen Face view: no view reset/remount.
+    const requestsBefore = viewport.viewRequests.length;
+    adapter.setGarments({
+      appearance_id: "appearance-1",
+      garments: [],
+      garments_off: ["garment-top"],
+    });
+    expect(adapter.getDiagnostics().garmentsOff).toEqual(["garment-top"]);
+    expect(viewport.viewRequests).toHaveLength(requestsBefore);
+    expect(viewport.viewRequests.at(-1)?.view).toEqual({ kind: "face" });
+    expect(adapter.getDiagnostics().modelLoads).toBe(loads);
+
+    const body = adapter.setView("body");
+    expect(body).toEqual({
+      ok: true,
+      view: { center: [0.5, 0.5], scale: 1 },
+      applied: true,
+    });
+    expect(viewport.viewRequests.at(-1)?.view).toEqual({ kind: "body" });
+
+    adapter.setView("face");
+    const cleared = adapter.setView(null);
+    expect(cleared).toEqual({
+      ok: true,
+      view: { center: [0.5, 0.5], scale: 1 },
+      applied: true,
+    });
+    expect(viewport.viewRequests.at(-1)?.view).toEqual({ kind: "body" });
+  });
+
+  it("uses geometry for other known views and accepts the core's resolved preset objects", async () => {
+    const { adapter, viewport } = await mountedOutfit();
+    const custom = adapter.setView({ center: [0.5, 0.3], scale: 2 });
+    expect(custom).toEqual({
+      ok: true,
+      view: { center: [0.5, 0.3], scale: 2 },
+      applied: true,
+    });
+    expect(viewport.viewRequests.at(-1)?.view).toEqual({
+      kind: "preset",
+      preset: { center: [0.5, 0.3], scale: 2 },
+    });
+
+    // Stage resolves the default face preset to a geometry object; the adapter
+    // still recognises it as the special head-and-shoulders Face view.
+    const resolvedFace = adapter.setView({ center: [0.5, 0.22], scale: 2 });
+    expect(resolvedFace).toMatchObject({ ok: true, view: { center: [0.5, 0.22], scale: 2 } });
+    expect(viewport.viewRequests.at(-1)?.view).toEqual({ kind: "face" });
+
+    const resolvedBody = adapter.setView({ center: [0.5, 0.5], scale: 1 });
+    expect(resolvedBody).toMatchObject({ ok: true, view: { center: [0.5, 0.5], scale: 1 } });
+    expect(viewport.viewRequests.at(-1)?.view).toEqual({ kind: "body" });
+  });
+
+  it("warns once for an unknown view and changes nothing", async () => {
+    const { adapter, viewport, log } = await mountedOutfit();
+    adapter.setView("face");
+    const requestsBefore = viewport.viewRequests.length;
+    const rendersBefore = viewport.renders.length;
+
+    const first = adapter.setView("profile");
+    const second = adapter.setView("profile");
+    expect(first).toMatchObject({ ok: false, code: "unknown_view" });
+    expect(second).toMatchObject({ ok: false, code: "unknown_view" });
+    const viewWarnings = adapter
+      .getDiagnostics()
+      .warnings.filter((warning) => warning.includes("unknown view"));
+    expect(viewWarnings).toHaveLength(1);
+    expect(viewWarnings[0]).toContain("profile");
+    expect(log.mock.calls.filter(([message]) => String(message).includes("unknown view"))).toHaveLength(1);
+    expect(viewport.viewRequests).toHaveLength(requestsBefore);
+    expect(viewport.viewRequests.at(-1)?.view).toEqual({ kind: "face" });
+    expect(viewport.renders).toHaveLength(rendersBefore);
+  });
+
+  it("resolves a manifest-declared named view from its geometry", async () => {
+    const { adapter, loader, viewport } = makeAdapter();
+    const root = new FakeNode("LookRoot");
+    loader.add("/api/avatar/assets/look-r-model", { root });
+    const look = resolvedLook({
+      id: "look-r",
+      manifest: { views: { profile: { center: [0.5, 0.3], scale: 1.8 } } },
+      assets: [modelAsset("m", "/api/avatar/assets/look-r-model")],
+    });
+    await adapter.loadAppearance(asManifest(lookDocument({ look })));
+    await adapter.mount(TARGET, STATE);
+    const result = adapter.setView("profile");
+    expect(result).toEqual({
+      ok: true,
+      view: { center: [0.5, 0.3], scale: 1.8 },
+      applied: true,
+    });
+    expect(viewport.viewRequests.at(-1)?.view).toEqual({
+      kind: "preset",
+      preset: { center: [0.5, 0.3], scale: 1.8 },
+    });
+  });
+
+  it("warns once for malformed geometry and leaves the camera view alone", async () => {
+    const { adapter, viewport } = await mountedOutfit();
+    adapter.setView("face");
+    const before = viewport.viewRequests.length;
+    const result = adapter.setView({ center: [0.5, 0.5], scale: 0 } as never);
+    expect(result).toMatchObject({ ok: false, code: "invalid_view" });
+    adapter.setView({ center: "bad", scale: 2 } as never);
+    const warnings = adapter
+      .getDiagnostics()
+      .warnings.filter((warning) => warning.includes("invalid view"));
+    expect(warnings).toHaveLength(1);
+    expect(viewport.viewRequests).toHaveLength(before);
+    expect(viewport.viewRequests.at(-1)?.view).toEqual({ kind: "face" });
+  });
+});
+
+describe("VrmAdapter — render settings (0.7.0)", () => {
+  function blinkLook() {
+    return resolvedLook({
+      id: "look-r",
+      manifest: {},
+      assets: [modelAsset("look-r-model", "/api/avatar/assets/look-r-model")],
+    });
+  }
+
+  it("mounts with the Soft defaults when the document has no render", async () => {
+    const { adapter, loader, viewport } = makeAdapter();
+    const root = new FakeNode("LookRoot");
+    loader.add("/api/avatar/assets/look-r-model", { root });
+    await adapter.loadAppearance(
+      asManifest(lookDocument({ look: blinkLook() })),
+    );
+    await adapter.mount(TARGET, STATE);
+    expect(viewport.renderSettings.at(-1)).toEqual(DEFAULT_RENDER_SETTINGS);
+    expect(adapter.getDiagnostics().render).toEqual(DEFAULT_RENDER_SETTINGS);
+    expect(adapter.getDiagnostics().warnings).toEqual([]);
+  });
+
+  it("reads document.render at mount, drops invalid fields with a warning, and resolves defaults", async () => {
+    const { adapter, loader, viewport } = makeAdapter();
+    const root = new FakeNode("LookRoot");
+    loader.add("/api/avatar/assets/look-r-model", { root });
+    const doc = {
+      ...lookDocument({ look: blinkLook() }),
+      render: {
+        style: "toon",
+        outline: { width: 3, color: "#AABBCC" },
+        shading: { depth: 0.8 },
+        light: { direction: "left" },
+      },
+    };
+    await adapter.loadAppearance(asManifest(doc));
+    await adapter.mount(TARGET, STATE);
+    expect(viewport.renderSettings.at(-1)).toMatchObject({
+      style: "toon",
+      outline: { width: 0.25, color: "#aabbcc" },
+      shading: { depth: 0.8 },
+      light: { direction: "left" },
+    });
+    expect(adapter.getDiagnostics().render).toEqual(viewport.renderSettings.at(-1));
+    expect(adapter.getDiagnostics().warnings.join("\n")).toContain("render outline.width");
+  });
+
+  it("applies setRender live without remounting or reloading, latest wins, null resets", async () => {
+    const { adapter, loader, viewport } = makeAdapter();
+    const root = new FakeNode("LookRoot");
+    loader.add("/api/avatar/assets/look-r-model", { root });
+    await adapter.loadAppearance(asManifest(lookDocument({ look: blinkLook() })));
+    await adapter.mount(TARGET, STATE);
+    const loadsBefore = adapter.getDiagnostics().modelLoads;
+    const rendersBefore = viewport.renders.length;
+    viewport.renderSettings.length = 0;
+
+    adapter.setRender({ render: { style: "toon", outline: { width: 0.2 }, shading: { rim: 0.8 } } });
+    expect(viewport.renderSettings.at(-1)).toMatchObject({
+      style: "toon",
+      outline: { width: 0.2 },
+      shading: { rim: 0.8, depth: 0.5 },
+    });
+    adapter.setRender({
+      render: { style: "toon", outline: { width: 0.9, color: "#000000" }, light: { direction: "right" } },
+    });
+    expect(viewport.renderSettings.at(-1)).toMatchObject({
+      style: "toon",
+      outline: { width: 0.9, color: "#000000" },
+      light: { direction: "right" },
+    });
+    expect(viewport.renderSettings).toHaveLength(2);
+    expect(adapter.getDiagnostics().modelLoads).toBe(loadsBefore);
+    expect(adapter.getDiagnostics().status).toBe("ready");
+    expect(viewport.renders.length).toBeGreaterThan(rendersBefore);
+    expect(viewport.disposed).toBe(false);
+
+    adapter.setRender({ render: null });
+    expect(viewport.renderSettings.at(-1)).toEqual(DEFAULT_RENDER_SETTINGS);
+    expect(adapter.getDiagnostics().render).toEqual(DEFAULT_RENDER_SETTINGS);
+
+    adapter.setRender({ render: {} });
+    expect(adapter.getDiagnostics().render).toEqual(DEFAULT_RENDER_SETTINGS);
+  });
+
+  it("drops invalid setRender fields with warnings and ignores malformed payloads", async () => {
+    const { adapter, loader, viewport } = makeAdapter();
+    loader.add("/api/avatar/assets/look-r-model", { root: new FakeNode("LookRoot") });
+    await adapter.loadAppearance(asManifest(lookDocument({ look: blinkLook() })));
+    await adapter.mount(TARGET, STATE);
+    viewport.renderSettings.length = 0;
+
+    adapter.setRender({
+      render: { style: "toon", outline: { width: 4 }, tone: { mode: "film" } } as never,
+    });
+    expect(viewport.renderSettings.at(-1)).toMatchObject({ style: "toon", tone: { mode: "none" } });
+    const warnings = adapter.getDiagnostics().warnings.join("\n");
+    expect(warnings).toContain("render outline.width");
+    expect(warnings).toContain("render tone.mode");
+
+    const before = viewport.renderSettings.length;
+    adapter.setRender({ render: "toon" } as never);
+    expect(viewport.renderSettings).toHaveLength(before);
+  });
+
+  it("gives garments the style when a form B outfit is mounted and on every setRender", async () => {
+    const { adapter, loader, viewport } = makeAdapter();
+    const body = bodyRoot();
+    const top = garmentRoot();
+    loader.add("/api/avatar/assets/body-1-model", { root: body.root });
+    loader.add("/api/avatar/assets/garment-top-model", { root: top.root });
+    const doc = {
+      ...bodyDocument({ body: bodyLook(), garments: [garmentLook({ id: "garment-top" })] }),
+      render: { style: "toon", outline: { width: 0.4 } },
+    };
+    await adapter.loadAppearance(asManifest(doc));
+    await adapter.mount(TARGET, STATE);
+    expect(viewport.renderSettings.at(-1)).toMatchObject({
+      style: "toon",
+      outline: { width: 0.4 },
+    });
+    expect(viewport.renders.at(-1)?.root).toBe(body.root);
+    expect(adapter.getDiagnostics().garmentIds).toEqual(["garment-top"]);
+
+    viewport.renderSettings.length = 0;
+    adapter.setRender({ render: { style: "toon", outline: { width: 0.8 } } });
+    expect(viewport.renderSettings.at(-1)).toMatchObject({ outline: { width: 0.8 } });
+    expect(adapter.getDiagnostics().modelLoads).toBe(2);
+    expect(viewport.renders.at(-1)?.root).toBe(body.root);
+  });
+
+  it("treats a document with a retired style value as an unknown style", async () => {
+    const { adapter, loader, viewport } = makeAdapter();
+    const root = new FakeNode("LookRoot");
+    loader.add("/api/avatar/assets/look-r-model", { root });
+    const retiredStyle = ["koi", "katsu"].join("");
+    const doc = {
+      ...lookDocument({ look: blinkLook() }),
+      render: { style: retiredStyle, outline: { width: 0.4 } },
+    };
+    await adapter.loadAppearance(asManifest(doc));
+    await adapter.mount(TARGET, STATE);
+    expect(viewport.renderSettings.at(-1)).toMatchObject({
+      style: "pbr",
+      outline: { width: 0.4 },
+    });
+    const warnings = adapter.getDiagnostics().warnings.join("\n");
+    expect(warnings).toContain("render style");
+    expect(warnings).toContain("expected one of pbr, toon, anime; dropped");
+  });
+});

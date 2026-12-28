@@ -19,7 +19,7 @@ import {
 import { BRIDGE_CHANNEL, channelOf } from "../src/bridge.js";
 import { StageError, createStage, type CreateStageOptions, type Stage } from "../src/stage.js";
 import type { AvatarStageState } from "../src/reducer.js";
-import type { StageEvent } from "../src/events.js";
+import type { StageEvent, SetRenderPayload } from "../src/events.js";
 import { avatarStateSnapshot, entityUtterance } from "./fixtures/engine-payloads.js";
 import type { Viseme } from "../src/viseme.js";
 
@@ -75,6 +75,10 @@ class RecordingAdapter implements StageAdapter {
 
   setBlink(action: { enabled: boolean }): void {
     this.calls.push({ name: "setBlink", payload: action });
+  }
+
+  setRender(action: SetRenderPayload): void {
+    this.calls.push({ name: "setRender", payload: action });
   }
 
   destroy(): void {
@@ -799,6 +803,78 @@ describe("setBlink action (0.6.0)", () => {
         v: 1,
         type: "stage/event",
         event: { type: "setBlink", payload: { enabled: false } },
+      }),
+    ).toBe(BRIDGE_CHANNEL.APPEARANCE);
+  });
+});
+
+describe("setRender action (0.7.0)", () => {
+  it("dispatches setRender to the mounted adapter, latest wins, and leaves state untouched", async () => {
+    const { stage, adapter } = await created();
+    const before = stage.snapshot();
+    adapter.calls.length = 0;
+
+    stage.dispatch({
+      type: "setRender",
+      payload: { render: { style: "toon", outline: { width: 0.4 } } },
+    });
+    stage.tick(0);
+    stage.setRender({
+      render: { style: "toon", outline: { width: 0.8 }, light: { direction: "left" } },
+    });
+    stage.tick(16);
+    expect(adapter.calls.filter((call) => call.name === "setRender")).toEqual([
+      { name: "setRender", payload: { render: { style: "toon", outline: { width: 0.4 } } } },
+      {
+        name: "setRender",
+        payload: {
+          render: { style: "toon", outline: { width: 0.8 }, light: { direction: "left" } },
+        },
+      },
+    ]);
+    expect(stage.snapshot().expression).toEqual(before.expression);
+    expect(stage.snapshot().appearance).toEqual(before.appearance);
+    expect(stage.snapshot().speaking).toEqual(before.speaking);
+    expect(stage.snapshot().view).toEqual(before.view);
+
+    adapter.calls.length = 0;
+    stage.setRender({ render: null });
+    stage.tick(32);
+    expect(adapter.calls.filter((call) => call.name === "setRender")).toEqual([
+      { name: "setRender", payload: { render: null } },
+    ]);
+  });
+
+  it("drops invalid setRender fields with invalid_render warnings but still applies the rest", async () => {
+    const { stage, adapter } = await created();
+    adapter.calls.length = 0;
+    stage.dispatch({
+      type: "setRender",
+      payload: { render: { style: "toon", outline: { width: 9 }, tone: { mode: "aces" } } },
+    });
+    stage.tick(0);
+    expect(adapter.calls.filter((call) => call.name === "setRender")).toEqual([
+      { name: "setRender", payload: { render: { style: "toon", tone: { mode: "aces" } } } },
+    ]);
+    const codes = stage.snapshot().warnings.map((warning) => warning.code);
+    expect(codes).toContain("invalid_render");
+  });
+
+  it("rejects a malformed setRender payload with an unhandled_event warning", async () => {
+    const { stage, adapter } = await created();
+    adapter.calls.length = 0;
+    stage.dispatch({ type: "setRender", payload: { render: "toon" } } as never);
+    stage.tick(0);
+    expect(adapter.calls.filter((call) => call.name === "setRender")).toEqual([]);
+    expect(stage.snapshot().warnings.map((warning) => warning.code)).toContain("unhandled_event");
+  });
+
+  it("routes setRender on the appearance bridge channel", () => {
+    expect(
+      channelOf({
+        v: 1,
+        type: "stage/event",
+        event: { type: "setRender", payload: { render: null } },
       }),
     ).toBe(BRIDGE_CHANNEL.APPEARANCE);
   });

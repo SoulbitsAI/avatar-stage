@@ -43,11 +43,14 @@ import {
   STAGE_LOCAL_EVENT_TYPE,
   parseSetBlinkPayload,
   parseSetGarmentsPayload,
+  parseSetRenderPayload,
   type AvatarStateSnapshot,
   type SetBlinkPayload,
   type SetGarmentsPayload,
+  type SetRenderPayload,
 } from "./events.js";
 import { normalizeViseme } from "./viseme.js";
+import type { StageHostEvent } from "./texture.js";
 import {
   VIEW_TRANSITION_MS,
   cloneViewPreset,
@@ -73,6 +76,7 @@ export type StageErrorCode =
   | "document_unsupported"
   | "mount_failed"
   | "adapter_failed"
+  | "texture_memory_exhausted"
   | "destroyed";
 
 /**
@@ -148,7 +152,17 @@ export interface CreateStageOptions {
   onState?: (state: AvatarStageState, previous: AvatarStageState) => void;
   /** Called once per new (deduplicated) warning. */
   onWarning?: (warning: StageWarning) => void;
-  /** Called when the adapter throws during a tick (the loop then stops). */
+  /**
+   * Called for stage-directed host events (0.8.0), e.g.
+   * `{ type: "texture_quality", payload: { quality, cap, shrunk,
+   * estimated_bytes, reason } }` after a load that shrank textures.
+   */
+  onEvent?: (event: StageHostEvent) => void;
+  /**
+   * Called when the adapter throws during a tick (the loop then stops), or
+   * reports an asynchronous adapter error such as `texture_memory_exhausted`
+   * (0.8.0). The error carries a `code` where applicable.
+   */
   onError?: (error: unknown) => void;
   /**
    * Auto-zoom selector (0.2.0). Omitted/`true` = enabled with defaults (face
@@ -249,6 +263,12 @@ export interface Stage {
    * action (`{ enabled: boolean }`) for the mounted adapter without a remount.
    */
   setBlink(action: SetBlinkPayload): void;
+  /**
+   * Apply render settings to the mounted adapter without a remount (0.7.0):
+   * queues a `setRender` action `{ render: RenderSettings | null }`; latest
+   * wins, `null` returns to the built-in Soft look.
+   */
+  setRender(action: SetRenderPayload): void;
   /** Stop, release the adapter. Idempotent. */
   destroy(): void;
 }
@@ -583,11 +603,21 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
   // load creates one again).
   let currentVariant = variant;
   let blinkEnabled = true;
+  const emitHostEvent = (event: StageHostEvent): void => {
+    if (destroyed) return;
+    options.onEvent?.(event);
+  };
+  const reportAdapterError = (error: unknown): void => {
+    if (destroyed) return;
+    options.onError?.(error);
+  };
   let adapter: StageAdapter | null = factory({
     target: options.canvas,
     transitionMs,
     now: clock,
     options: options.adapterOptions,
+    emitEvent: emitHostEvent,
+    reportError: reportAdapterError,
   });
   // The current mount target: `createStage({ canvas })` or `stage.mount(target)`.
   let mountTarget: StageMountTarget | undefined = options.canvas;
@@ -599,6 +629,8 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
       transitionMs,
       now: clock,
       options: options.adapterOptions,
+      emitEvent: emitHostEvent,
+      reportError: reportAdapterError,
     });
     // Adapters default to blinking enabled; only a disabled switch needs to be
     // carried over to a replacement adapter.
@@ -818,6 +850,10 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
             blinkEnabled = action.enabled;
             adapter?.setBlink?.(action);
           }
+        } else if (event.type === STAGE_LOCAL_EVENT_TYPE.SET_RENDER) {
+          const action = parseSetRenderPayload(event.payload);
+          next = reduce(next, event);
+          if (action) adapter?.setRender?.(action);
         } else {
           next = reduce(next, event);
         }
@@ -1049,6 +1085,13 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
     setBlink: (action) => {
       emit({
         type: STAGE_LOCAL_EVENT_TYPE.SET_BLINK,
+        payload: action,
+        t: clock(),
+      });
+    },
+    setRender: (action) => {
+      emit({
+        type: STAGE_LOCAL_EVENT_TYPE.SET_RENDER,
         payload: action,
         t: clock(),
       });
