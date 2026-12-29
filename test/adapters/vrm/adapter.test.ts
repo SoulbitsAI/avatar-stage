@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import type { AppearanceManifest, StageMountTarget } from "../../../src/adapter.js";
-import { DEFAULT_RENDER_SETTINGS } from "../../../src/render.js";
+import { DEFAULT_RENDER_SETTINGS, resolveRenderSettings } from "../../../src/render.js";
 import { createInitialState } from "../../../src/reducer.js";
 import {
   VrmAdapter,
@@ -13,6 +13,7 @@ import {
   FakeExpressionManager,
   FakeHumanoid,
   FakeModelLoader,
+  FakeMorphMesh,
   FakeNode,
   FakeSkeleton,
   VRM1_STANDARD_EXPRESSIONS,
@@ -788,6 +789,95 @@ describe("VrmAdapter — expression reconciliation on update", () => {
   });
 });
 
+describe("VrmAdapter — composed face channel (0.11.0, 7-4a)", () => {
+  it("writes raw face morphs after vrm.update, applies intensity and issues missing morphs once", async () => {
+    const { adapter, loader } = makeAdapter();
+    const root = new FakeNode("LookRoot");
+    const mesh = new FakeMorphMesh("Body", [
+      "Eye Happy",
+      "Eyebrow Smug",
+      "Mouth Happy (Broad)",
+      "Mouth Big A",
+      "Eye Closed",
+    ]);
+    root.add(mesh);
+    const manager = new FakeExpressionManager(VRM1_STANDARD_EXPRESSIONS);
+    const update = vi.fn(() => {
+      // Three-vrm's expression manager clears bound morph targets in update.
+      mesh.morphTargetInfluences[mesh.morphTargetDictionary["Eye Happy"]!] = 0;
+    });
+    loader.add("/api/avatar/assets/look-r-model", {
+      root,
+      vrm: {
+        scene: root,
+        update,
+        humanoid: new FakeHumanoid(["leftUpperArm"]),
+        expressionManager: manager,
+      },
+    });
+    const look = resolvedLook({
+      id: "look-r",
+      manifest: {
+        expressions: {
+          joy: {
+            morphs: { "Eye Happy": 1, "Eyebrow Smug": 0.4, "Missing Eye": 1 },
+            mouth: { "Mouth Happy (Broad)": 0.8 },
+          },
+        },
+        visemes: {
+          aa: { morphs: { "Mouth Big A": 1 } },
+        },
+        blink: { morphs: { "Eye Closed": 1 }, interval: [2, 6], duration: 220 },
+      },
+      assets: [modelAsset("m", "/api/avatar/assets/look-r-model")],
+    });
+    await adapter.loadAppearance(asManifest(lookDocument({ look })));
+    await adapter.mount(TARGET, STATE);
+    expect(adapter.getDiagnostics().issues).toEqual([
+      expect.objectContaining({
+        code: "missing_morph",
+        severity: "warning",
+        path: "expressions.joy.morphs.Missing Eye",
+      }),
+    ]);
+
+    const joyState = {
+      ...STATE,
+      expression: {
+        ...STATE.expression,
+        key: "joy",
+        intensity: 0.5,
+        dominantEmotion: "joy",
+      },
+    };
+    adapter.transition(joyState, { crossfadeMs: 0, reason: "expression" });
+    adapter.update(joyState, 16);
+    expect(update).toHaveBeenCalled();
+    expect(mesh.value("Eye Happy")).toBeCloseTo(0.5, 6);
+    expect(mesh.value("Eyebrow Smug")).toBeCloseTo(0.2, 6);
+    expect(mesh.value("Mouth Happy (Broad)")).toBeCloseTo(0.4, 6);
+    expect(manager.value("happy")).toBe(0);
+
+    // A changed intensity with the same key also reaches the face channel.
+    const stronger = {
+      ...joyState,
+      expression: { ...joyState.expression, intensity: 1 },
+    };
+    adapter.update(stronger, 16);
+    expect(mesh.value("Eye Happy")).toBe(1);
+    expect(mesh.value("Mouth Happy (Broad)")).toBeCloseTo(0.8, 6);
+
+    // Raw viseme morphs reach the mesh after update; the missing issue is unique.
+    adapter.update(stronger, 400);
+    adapter.setSpeaking("aa", 1);
+    expect(mesh.value("Mouth Big A")).toBeCloseTo(1, 6);
+    expect(mesh.value("Mouth Happy (Broad)")).toBe(0);
+    expect(adapter.getDiagnostics().issues.filter((issue) => issue.code === "missing_morph")).toHaveLength(
+      1,
+    );
+  });
+});
+
 describe("VrmAdapter — garment switches (0.5.0)", () => {
   function outfit(options: { braOn?: boolean; topOn?: boolean } = {}) {
     const { adapter, loader, viewport, log } = makeAdapter();
@@ -1408,6 +1498,132 @@ describe("VrmAdapter — render settings (0.7.0)", () => {
     expect(viewport.renderSettings.at(-1)).toMatchObject({ outline: { width: 0.8 } });
     expect(adapter.getDiagnostics().modelLoads).toBe(2);
     expect(viewport.renders.at(-1)?.root).toBe(body.root);
+  });
+
+  it("starts a model with toon materials in Anime and one without in Soft (0.12.1)", async () => {
+    const toon = makeAdapter();
+    const toonRoot = new FakeNode("ToonRoot");
+    toonRoot.add(
+      new FakeNode("Body", {
+        material: [{ isMToonMaterial: false }, { isMToonMaterial: true }],
+      }),
+    );
+    toon.loader.add("/api/avatar/assets/toon-model", { root: toonRoot });
+    const toonLook = resolvedLook({
+      id: "look-toon",
+      manifest: {},
+      assets: [modelAsset("toon-model", "/api/avatar/assets/toon-model")],
+    });
+    await toon.adapter.loadAppearance(asManifest(lookDocument({ look: toonLook })));
+    await toon.adapter.mount(TARGET, STATE);
+    expect(toon.viewport.renderSettings.at(-1)).toEqual(resolveRenderSettings({}, "anime"));
+    expect(toon.viewport.renderSettings.at(-1)?.style).toBe("anime");
+    expect(toon.adapter.getDiagnostics().render.style).toBe("anime");
+    expect(toon.adapter.getDiagnostics().builtInStyle).toBe("anime");
+    expect(toon.adapter.getBuiltInStyle()).toBe("anime");
+
+    const plain = makeAdapter();
+    const plainRoot = new FakeNode("PlainRoot");
+    plainRoot.add(new FakeNode("Body", { material: { isMToonMaterial: false } }));
+    plain.loader.add("/api/avatar/assets/plain-model", { root: plainRoot });
+    const plainLook = resolvedLook({
+      id: "look-plain",
+      manifest: {},
+      assets: [modelAsset("plain-model", "/api/avatar/assets/plain-model")],
+    });
+    await plain.adapter.loadAppearance(asManifest(lookDocument({ look: plainLook })));
+    await plain.adapter.mount(TARGET, STATE);
+    expect(plain.viewport.renderSettings.at(-1)).toEqual(DEFAULT_RENDER_SETTINGS);
+    expect(plain.adapter.getDiagnostics().builtInStyle).toBe("pbr");
+  });
+
+  it("lets an authored style win from the set tier and from the user tier, and falls back to the model style when absent", async () => {
+    const { adapter, loader, viewport } = makeAdapter();
+    const toonRoot = new FakeNode("ToonRoot");
+    toonRoot.add(new FakeNode("Body", { material: { isMToonMaterial: true } }));
+    loader.add("/api/avatar/assets/toon-model", { root: toonRoot });
+    const look = resolvedLook({
+      id: "look-toon",
+      manifest: {},
+      assets: [modelAsset("toon-model", "/api/avatar/assets/toon-model")],
+    });
+    await adapter.loadAppearance(
+      asManifest({ ...lookDocument({ look }), render: { style: "toon" } }),
+    );
+    await adapter.mount(TARGET, STATE);
+    expect(viewport.renderSettings.at(-1)?.style).toBe("toon");
+    expect(adapter.getDiagnostics().builtInStyle).toBe("anime");
+
+    viewport.renderSettings.length = 0;
+    adapter.setRender({ render: { style: "pbr" } });
+    expect(viewport.renderSettings.at(-1)).toEqual(DEFAULT_RENDER_SETTINGS);
+    expect(adapter.getDiagnostics().builtInStyle).toBe("anime");
+
+    adapter.setRender({ render: { outline: { width: 0.6 } } });
+    expect(viewport.renderSettings.at(-1)).toMatchObject({
+      style: "anime",
+      outline: { width: 0.6 },
+    });
+    adapter.setRender({ render: null });
+    expect(viewport.renderSettings.at(-1)).toEqual(resolveRenderSettings({}, "anime"));
+  });
+
+  it("re-evaluates the built-in style when the look changes", async () => {
+    const { adapter, loader, viewport } = makeAdapter();
+    const toonRoot = new FakeNode("ToonRoot");
+    toonRoot.add(new FakeNode("Body", { material: { isMToonMaterial: true } }));
+    const plainRoot = new FakeNode("PlainRoot");
+    const otherToonRoot = new FakeNode("OtherToonRoot");
+    otherToonRoot.add(
+      new FakeNode("Mesh", { material: [{ isMToonMaterial: true }, { isMToonMaterial: false }] }),
+    );
+    loader.add("/api/avatar/assets/look-a", { root: toonRoot });
+    loader.add("/api/avatar/assets/look-b", { root: plainRoot });
+    loader.add("/api/avatar/assets/look-c", { root: otherToonRoot });
+    const load = (id: string, url: string) =>
+      adapter.loadAppearance(
+        asManifest(
+          lookDocument({
+            look: resolvedLook({
+              id,
+              manifest: {},
+              assets: [modelAsset(id, url)],
+            }),
+          }),
+        ),
+      );
+    await adapter.mount(TARGET, STATE);
+
+    await load("look-a", "/api/avatar/assets/look-a");
+    expect(adapter.getDiagnostics().builtInStyle).toBe("anime");
+    expect(adapter.getDiagnostics().render.style).toBe("anime");
+
+    await load("look-b", "/api/avatar/assets/look-b");
+    expect(adapter.getDiagnostics().builtInStyle).toBe("pbr");
+    expect(adapter.getDiagnostics().render.style).toBe("pbr");
+    expect(viewport.renderSettings.at(-1)).toEqual(DEFAULT_RENDER_SETTINGS);
+
+    await load("look-c", "/api/avatar/assets/look-c");
+    expect(adapter.getDiagnostics().builtInStyle).toBe("anime");
+    expect(adapter.getDiagnostics().render.style).toBe("anime");
+  });
+
+  it("considers the outfit's garments when deciding the built-in style", async () => {
+    const { adapter, loader, viewport } = makeAdapter();
+    const body = bodyRoot();
+    const top = garmentRoot();
+    top.mesh.material = { isMToonMaterial: true };
+    loader.add("/api/avatar/assets/body-1-model", { root: body.root });
+    loader.add("/api/avatar/assets/garment-top-model", { root: top.root });
+    await adapter.loadAppearance(
+      asManifest(
+        bodyDocument({ body: bodyLook(), garments: [garmentLook({ id: "garment-top" })] }),
+      ),
+    );
+    await adapter.mount(TARGET, STATE);
+    expect(adapter.getDiagnostics().builtInStyle).toBe("anime");
+    expect(adapter.getDiagnostics().render.style).toBe("anime");
+    expect(viewport.renderSettings.at(-1)?.style).toBe("anime");
   });
 
   it("treats a document with a retired style value as an unknown style", async () => {

@@ -85,6 +85,81 @@ export interface VrmModelSource {
   format: VrmModelFormat;
 }
 
+/** Head pose requested by one expression (parsed now, applied in a later slice). */
+export interface VrmHeadSpec {
+  pitch?: number;
+  yaw?: number;
+  roll?: number;
+}
+
+/**
+ * One grade of a graded expression (0.12.0, D305): a face shown in full at
+ * intensity `at`. Graded expressions blend neighbouring grades linearly.
+ */
+export interface VrmGradeSpec {
+  /** Intensity from 0 to 1 at which this face is shown in full. */
+  at: number;
+  /** Optional VRM preset used as a base for this grade. */
+  preset: string | null;
+  /** Eye and brow morph weights (by the model's morph names). */
+  morphs: Record<string, number>;
+  /** Mouth morph weights (by the model's morph names). */
+  mouth: Record<string, number>;
+  /** This grade's face closes the eyes and obeys the closing-eyes rule. */
+  closesEyes: boolean;
+  /** Replacement eyes when the closed eyes are not allowed; null = fallback. */
+  eyesOpen: Record<string, number> | null;
+  /** Maximum seconds the eyes may stay closed per expression activation (default 5). */
+  closedEyesMaxSeconds: number;
+  /** When the closed eyes are allowed: while speaking (default) or always. */
+  closedEyesWhile: "speaking" | "always";
+}
+
+/**
+ * One manifest-composed expression (0.11.0, 7-4a; grades 0.12.0): the model's
+ * own morphs in three groups (eyes, brows, mouth). `morphs` carries the eyes
+ * and brows; the face channel classifies a morph name as eyes or brows.
+ * `mouth` is the mouth group, which yields to an active viseme. An expression
+ * uses either the single form (the fields below, no `grades`) or the graded
+ * form (`grades` present, single-form fields absent/ignored).
+ */
+export interface VrmExpressionSpec {
+  /** Optional VRM preset used as a base. */
+  preset: string | null;
+  /** Eye and brow morph weights (by the model's morph names). */
+  morphs: Record<string, number>;
+  /** Mouth morph weights (by the model's morph names). */
+  mouth: Record<string, number>;
+  /** `"additive"` (default) or `"none"`: suspends blinking while active. */
+  blink: "additive" | "none";
+  /** Parsed now; applied in the gaze/head slice. */
+  head: VrmHeadSpec | null;
+  /** Parsed now; applied in the gaze slice. */
+  gaze: string | null;
+  /** Scale all morph weights by the engine's intensity (default true single, false graded). */
+  scaleWithIntensity: boolean;
+  /** True when the expression carries raw eye/brow or mouth morph weights or grades. */
+  composed: boolean;
+  /** Grades when this is a graded expression; undefined for the single form. */
+  grades?: VrmGradeSpec[];
+}
+
+/** One manifest viseme mapping (0.11.0): raw morphs, a preset, or both. */
+export interface VrmVisemeSpec {
+  preset: string | null;
+  morphs: Record<string, number>;
+}
+
+/** Manifest blink block (0.11.0): raw morphs, interval (seconds) and duration (ms). */
+export interface VrmBlinkSpec {
+  /** Raw blink morph weights when `blink.morphs` was declared; null when absent. */
+  morphs: Record<string, number> | null;
+  /** Regular blink interval bounds in seconds, when declared. */
+  interval: [number, number] | null;
+  /** Whole blink curve duration in ms, when declared. */
+  duration: number | null;
+}
+
 /** Structured issue codes (never thrown). */
 export type VrmManifestIssueCode =
   | "not_an_object"
@@ -93,7 +168,12 @@ export type VrmManifestIssueCode =
   | "malformed_armature"
   | "malformed_hides"
   | "malformed_attach"
-  | "malformed_render";
+  | "malformed_render"
+  | "malformed_expressions"
+  | "malformed_visemes"
+  | "malformed_blink"
+  | "unknown_field"
+  | "missing_morph";
 
 /** One structured parse/validation note. */
 export interface VrmManifestIssue {
@@ -135,6 +215,12 @@ export interface VrmManifest {
    * are dropped with `malformed_render` issues.
    */
   render: RenderSettings | null;
+  /** Authored expression grammar (`manifest.expressions`, 0.11.0). */
+  expressions: Map<string, VrmExpressionSpec>;
+  /** Authored viseme grammar (`manifest.visemes`, 0.11.0). */
+  visemes: Map<string, VrmVisemeSpec>;
+  /** Authored blink block (`manifest.blink`, 0.11.0), or null when absent. */
+  blink: VrmBlinkSpec | null;
   /** Structured parse/validation notes (never thrown). */
   issues: VrmManifestIssue[];
   /** The untouched input document, for diagnostics/forward compatibility. */
@@ -339,6 +425,7 @@ const AUTHORED_KEYS = [
   "source",
   "expressions",
   "visemes",
+  "blink",
   "stances",
   "idleMotions",
   "render",
@@ -444,6 +531,474 @@ function collectHides(raw: unknown, issues: VrmManifestIssue[]): string[] {
   return names;
 }
 
+function noteIssue(
+  issues: VrmManifestIssue[],
+  code: VrmManifestIssueCode,
+  path: string,
+  message: string,
+  severity: VrmManifestIssue["severity"] = "warning",
+): void {
+  issues.push({ code, severity, path, message });
+}
+
+function noteUnknownFields(
+  value: Record<string, unknown>,
+  allowed: readonly string[],
+  path: string,
+  issues: VrmManifestIssue[],
+): void {
+  for (const key of Object.keys(value)) {
+    if (allowed.includes(key)) continue;
+    noteIssue(
+      issues,
+      "unknown_field",
+      path === "" ? key : `${path}.${key}`,
+      `unknown field "${key}" is ignored`,
+    );
+  }
+}
+
+function parseMorphWeights(
+  value: unknown,
+  path: string,
+  code: VrmManifestIssueCode,
+  issues: VrmManifestIssue[],
+): Record<string, number> | null {
+  if (value === undefined || value === null) return null;
+  if (!isRecord(value)) {
+    noteIssue(issues, code, path, `${path} is not an object; ignored`);
+    return null;
+  }
+  const weights: Record<string, number> = {};
+  for (const [rawName, rawWeight] of Object.entries(value)) {
+    const name = rawName.trim();
+    if (name === "") continue;
+    if (
+      typeof rawWeight !== "number" ||
+      !Number.isFinite(rawWeight) ||
+      rawWeight < 0
+    ) {
+      noteIssue(
+        issues,
+        code,
+        `${path}.${name}`,
+        `${path}.${name} must be a non-negative number; skipped`,
+      );
+      continue;
+    }
+    weights[name] = rawWeight;
+  }
+  return weights;
+}
+
+function parseStringField(
+  value: unknown,
+  path: string,
+  code: VrmManifestIssueCode,
+  issues: VrmManifestIssue[],
+): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string" || value.trim() === "") {
+    noteIssue(issues, code, path, `${path} must be a non-empty string; ignored`);
+    return null;
+  }
+  return value.trim();
+}
+
+const GRADE_FIELDS = [
+  "at",
+  "preset",
+  "morphs",
+  "mouth",
+  "closesEyes",
+  "eyesOpen",
+  "closedEyesMaxSeconds",
+  "closedEyesWhile",
+] as const;
+
+function parseGrades(
+  raw: unknown,
+  path: string,
+  issues: VrmManifestIssue[],
+): VrmGradeSpec[] {
+  if (!Array.isArray(raw)) {
+    noteIssue(issues, "malformed_expressions", path, `${path} is not an array; ignored`);
+    return [];
+  }
+  if (raw.length < 1 || raw.length > 4) {
+    noteIssue(
+      issues,
+      "malformed_expressions",
+      path,
+      `${path} must have one to four entries; got ${raw.length}`,
+    );
+  }
+  const parsed: VrmGradeSpec[] = [];
+  for (let index = 0; index < raw.length; index += 1) {
+    const item = raw[index];
+    const itemPath = `${path}[${index}]`;
+    if (!isRecord(item)) {
+      noteIssue(issues, "malformed_expressions", itemPath, `${itemPath} is not an object; skipped`);
+      continue;
+    }
+    noteUnknownFields(item, GRADE_FIELDS, itemPath, issues);
+
+    const atRaw = item.at;
+    if (
+      typeof atRaw !== "number" ||
+      !Number.isFinite(atRaw) ||
+      atRaw < 0 ||
+      atRaw > 1
+    ) {
+      noteIssue(
+        issues,
+        "malformed_expressions",
+        `${itemPath}.at`,
+        `${itemPath}.at must be a number from 0 to 1; grade skipped`,
+      );
+      continue;
+    }
+
+    const preset = parseStringField(
+      item.preset,
+      `${itemPath}.preset`,
+      "malformed_expressions",
+      issues,
+    );
+    const morphs =
+      parseMorphWeights(item.morphs, `${itemPath}.morphs`, "malformed_expressions", issues) ?? {};
+    const mouth =
+      parseMorphWeights(item.mouth, `${itemPath}.mouth`, "malformed_expressions", issues) ?? {};
+
+    let closesEyes = false;
+    if (item.closesEyes !== undefined && item.closesEyes !== null) {
+      if (typeof item.closesEyes === "boolean") {
+        closesEyes = item.closesEyes;
+      } else {
+        noteIssue(
+          issues,
+          "malformed_expressions",
+          `${itemPath}.closesEyes`,
+          `${itemPath}.closesEyes must be a boolean; using false`,
+        );
+      }
+    }
+
+    let eyesOpen: Record<string, number> | null = null;
+    if (item.eyesOpen !== undefined && item.eyesOpen !== null) {
+      eyesOpen = parseMorphWeights(
+        item.eyesOpen,
+        `${itemPath}.eyesOpen`,
+        "malformed_expressions",
+        issues,
+      );
+    }
+
+    let closedEyesMaxSeconds = 5;
+    if (item.closedEyesMaxSeconds !== undefined && item.closedEyesMaxSeconds !== null) {
+      if (
+        typeof item.closedEyesMaxSeconds === "number" &&
+        Number.isFinite(item.closedEyesMaxSeconds) &&
+        item.closedEyesMaxSeconds >= 0
+      ) {
+        closedEyesMaxSeconds = item.closedEyesMaxSeconds;
+      } else {
+        noteIssue(
+          issues,
+          "malformed_expressions",
+          `${itemPath}.closedEyesMaxSeconds`,
+          `${itemPath}.closedEyesMaxSeconds must be a non-negative finite number; using 5`,
+        );
+      }
+    }
+
+    let closedEyesWhile: "speaking" | "always" = "speaking";
+    if (item.closedEyesWhile !== undefined && item.closedEyesWhile !== null) {
+      if (item.closedEyesWhile === "speaking" || item.closedEyesWhile === "always") {
+        closedEyesWhile = item.closedEyesWhile;
+      } else {
+        noteIssue(
+          issues,
+          "malformed_expressions",
+          `${itemPath}.closedEyesWhile`,
+          `${itemPath}.closedEyesWhile must be "speaking" or "always"; using "speaking"`,
+        );
+      }
+    }
+
+    parsed.push({
+      at: atRaw,
+      preset,
+      morphs,
+      mouth,
+      closesEyes,
+      eyesOpen,
+      closedEyesMaxSeconds,
+      closedEyesWhile,
+    });
+  }
+
+  for (let index = 1; index < parsed.length; index += 1) {
+    if (parsed[index]!.at <= parsed[index - 1]!.at) {
+      noteIssue(
+        issues,
+        "malformed_expressions",
+        path,
+        `${path} must be strictly ascending by at; sorted ascending`,
+      );
+      break;
+    }
+  }
+  parsed.sort((a, b) => a.at - b.at);
+  if (parsed.length > 0 && parsed[0]!.at !== 0) {
+    noteIssue(
+      issues,
+      "malformed_expressions",
+      `${path}[0].at`,
+      `${path} must start at at = 0; got ${parsed[0]!.at}`,
+    );
+  }
+  if (parsed.length > 0 && parsed[parsed.length - 1]!.at >= 1) {
+    noteIssue(
+      issues,
+      "malformed_expressions",
+      `${path}[${parsed.length - 1}].at`,
+      `${path} must end below at = 1; got ${parsed[parsed.length - 1]!.at}`,
+    );
+  }
+  return parsed;
+}
+
+function parseExpressions(
+  raw: unknown,
+  issues: VrmManifestIssue[],
+): Map<string, VrmExpressionSpec> {
+  const map = new Map<string, VrmExpressionSpec>();
+  if (raw === undefined || raw === null) return map;
+  if (!isRecord(raw)) {
+    noteIssue(issues, "malformed_expressions", "expressions", "expressions is not an object; ignored");
+    return map;
+  }
+  const allowed = [
+    "preset",
+    "morphs",
+    "mouth",
+    "grades",
+    "blink",
+    "head",
+    "gaze",
+    "scaleWithIntensity",
+  ] as const;
+  for (const [rawKey, rawSpec] of Object.entries(raw)) {
+    const key = rawKey.trim();
+    if (key === "") continue;
+    const path = `expressions.${key}`;
+    if (!isRecord(rawSpec)) {
+      noteIssue(issues, "malformed_expressions", path, `${path} is not an object; skipped`);
+      continue;
+    }
+    noteUnknownFields(rawSpec, allowed, path, issues);
+
+    const hasOwn = (field: string): boolean =>
+      Object.prototype.hasOwnProperty.call(rawSpec, field);
+    const hasGrades = hasOwn("grades");
+    const hasSingle =
+      hasOwn("preset") || hasOwn("morphs") || hasOwn("mouth");
+    if (hasGrades && hasSingle) {
+      noteIssue(
+        issues,
+        "malformed_expressions",
+        path,
+        `${path} declares both the single form (preset/morphs/mouth) and grades; grades used`,
+      );
+    }
+
+    let preset: string | null = null;
+    let morphs: Record<string, number> = {};
+    let mouth: Record<string, number> = {};
+    let grades: VrmGradeSpec[] | undefined;
+    if (hasGrades) {
+      grades = parseGrades(rawSpec.grades, `${path}.grades`, issues);
+    } else {
+      preset = parseStringField(
+        rawSpec.preset,
+        `${path}.preset`,
+        "malformed_expressions",
+        issues,
+      );
+      morphs =
+        parseMorphWeights(rawSpec.morphs, `${path}.morphs`, "malformed_expressions", issues) ?? {};
+      mouth =
+        parseMorphWeights(rawSpec.mouth, `${path}.mouth`, "malformed_expressions", issues) ?? {};
+    }
+
+    let blink: "additive" | "none" = "additive";
+    if (rawSpec.blink !== undefined && rawSpec.blink !== null) {
+      if (rawSpec.blink === "additive" || rawSpec.blink === "none") {
+        blink = rawSpec.blink;
+      } else {
+        noteIssue(
+          issues,
+          "malformed_expressions",
+          `${path}.blink`,
+          `${path}.blink must be "additive" or "none"; using "additive"`,
+        );
+      }
+    }
+
+    let head: VrmHeadSpec | null = null;
+    if (rawSpec.head !== undefined && rawSpec.head !== null) {
+      if (!isRecord(rawSpec.head)) {
+        noteIssue(
+          issues,
+          "malformed_expressions",
+          `${path}.head`,
+          `${path}.head is not an object; ignored`,
+        );
+      } else {
+        noteUnknownFields(rawSpec.head, ["pitch", "yaw", "roll"], `${path}.head`, issues);
+        const parsedHead: VrmHeadSpec = {};
+        for (const axis of ["pitch", "yaw", "roll"] as const) {
+          const value = rawSpec.head[axis];
+          if (value === undefined || value === null) continue;
+          if (typeof value !== "number" || !Number.isFinite(value)) {
+            noteIssue(
+              issues,
+              "malformed_expressions",
+              `${path}.head.${axis}`,
+              `${path}.head.${axis} must be a finite number; ignored`,
+            );
+            continue;
+          }
+          parsedHead[axis] = value;
+        }
+        head = parsedHead;
+      }
+    }
+
+    const gaze = parseStringField(rawSpec.gaze, `${path}.gaze`, "malformed_expressions", issues);
+
+    let scaleWithIntensity = !hasGrades;
+    if (rawSpec.scaleWithIntensity !== undefined && rawSpec.scaleWithIntensity !== null) {
+      if (typeof rawSpec.scaleWithIntensity === "boolean") {
+        scaleWithIntensity = rawSpec.scaleWithIntensity;
+      } else {
+        noteIssue(
+          issues,
+          "malformed_expressions",
+          `${path}.scaleWithIntensity`,
+          `${path}.scaleWithIntensity must be a boolean; using ${scaleWithIntensity}`,
+        );
+      }
+    }
+
+    const composed = hasGrades
+      ? (grades?.length ?? 0) > 0
+      : Object.keys(morphs).length > 0 || Object.keys(mouth).length > 0;
+    const base: VrmExpressionSpec = {
+      preset,
+      morphs,
+      mouth,
+      blink,
+      head,
+      gaze,
+      scaleWithIntensity,
+      composed,
+    };
+    if (hasGrades) {
+      base.grades = grades ?? [];
+    }
+    map.set(key, base);
+  }
+  return map;
+}
+
+function parseVisemes(
+  raw: unknown,
+  issues: VrmManifestIssue[],
+): Map<string, VrmVisemeSpec> {
+  const map = new Map<string, VrmVisemeSpec>();
+  if (raw === undefined || raw === null) return map;
+  if (!isRecord(raw)) {
+    noteIssue(issues, "malformed_visemes", "visemes", "visemes is not an object; ignored");
+    return map;
+  }
+  const allowed = ["morphs", "preset"] as const;
+  for (const [rawKey, rawSpec] of Object.entries(raw)) {
+    const key = rawKey.trim();
+    if (key === "") continue;
+    const path = `visemes.${key}`;
+    if (!isRecord(rawSpec)) {
+      noteIssue(issues, "malformed_visemes", path, `${path} is not an object; skipped`);
+      continue;
+    }
+    noteUnknownFields(rawSpec, allowed, path, issues);
+    const preset = parseStringField(rawSpec.preset, `${path}.preset`, "malformed_visemes", issues);
+    const morphs =
+      parseMorphWeights(rawSpec.morphs, `${path}.morphs`, "malformed_visemes", issues) ?? {};
+    map.set(key, { preset, morphs });
+  }
+  return map;
+}
+
+function parseBlink(raw: unknown, issues: VrmManifestIssue[]): VrmBlinkSpec | null {
+  if (raw === undefined || raw === null) return null;
+  if (!isRecord(raw)) {
+    noteIssue(issues, "malformed_blink", "blink", "blink is not an object; ignored");
+    return null;
+  }
+  noteUnknownFields(raw, ["morphs", "interval", "duration"], "blink", issues);
+
+  let morphs: Record<string, number> | null = null;
+  if (raw.morphs !== undefined && raw.morphs !== null) {
+    morphs = parseMorphWeights(raw.morphs, "blink.morphs", "malformed_blink", issues);
+  }
+
+  let interval: [number, number] | null = null;
+  if (raw.interval !== undefined && raw.interval !== null) {
+    if (
+      Array.isArray(raw.interval) &&
+      raw.interval.length === 2 &&
+      typeof raw.interval[0] === "number" &&
+      typeof raw.interval[1] === "number" &&
+      Number.isFinite(raw.interval[0]) &&
+      Number.isFinite(raw.interval[1]) &&
+      raw.interval[0] >= 0 &&
+      raw.interval[1] >= 0 &&
+      raw.interval[0] <= raw.interval[1]
+    ) {
+      interval = [raw.interval[0], raw.interval[1]];
+    } else {
+      noteIssue(
+        issues,
+        "malformed_blink",
+        "blink.interval",
+        "blink.interval must be [min, max] in non-negative seconds with min <= max; ignored",
+      );
+    }
+  }
+
+  let duration: number | null = null;
+  if (raw.duration !== undefined && raw.duration !== null) {
+    if (
+      typeof raw.duration === "number" &&
+      Number.isFinite(raw.duration) &&
+      raw.duration > 0
+    ) {
+      duration = raw.duration;
+    } else {
+      noteIssue(
+        issues,
+        "malformed_blink",
+        "blink.duration",
+        "blink.duration must be a positive number of milliseconds; ignored",
+      );
+    }
+  }
+
+  return { morphs, interval, duration };
+}
+
 function collectRender(
   value: unknown,
   issues: VrmManifestIssue[],
@@ -545,6 +1100,9 @@ export function parseVrmManifest(
 
   const hides = collectHides(doc.hides, issues);
   const render = collectRender(doc.render, issues);
+  const expressions = parseExpressions(doc.expressions, issues);
+  const visemes = parseVisemes(doc.visemes, issues);
+  const blink = parseBlink(doc.blink, issues);
 
   return {
     id: asString(raw.id) ?? null,
@@ -557,6 +1115,9 @@ export function parseVrmManifest(
     attach,
     hides,
     render,
+    expressions,
+    visemes,
+    blink,
     issues,
     raw: source,
   };

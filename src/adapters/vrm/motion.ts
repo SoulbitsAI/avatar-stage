@@ -1,6 +1,7 @@
 /**
- * The VRM motion rig (phase 7-1, first slice): relaxed standing rest pose,
- * additive idle motion, blinking, expression presets and lip-sync visemes.
+ * The VRM motion rig (phase 7-1, first slice; face channel 0.11.0, 7-4a):
+ * relaxed standing rest pose, additive idle motion, blinking, expression
+ * presets and composed raw morph expressions, and lip-sync visemes.
  *
  * The rig is written against the small structural surfaces in `runtime.ts`
  * (`VrmHumanoidLike`, `VrmExpressionManagerLike`, `VrmBoneNodeLike`) and never
@@ -14,32 +15,35 @@
  *     faces +Z and its left is +X. Per bone the final rotation is
  *     `rest × idle1 × idle2 × …` (idle applied after rest). `idle: false`
  *     disables the idle layer (rest pose only).
- *   - **Expression (pose channel)** — only the five emotion presets
- *     (`happy`, `angry`, `sad`, `relaxed`, `surprised`) and a manifest
- *     `expression_map` target are ever written. The engine's core names
- *     (`joy`, `sadness`, …) resolve through `VRM_EMOTION_ALIASES` after
- *     `expression_map` and before the plain preset name. Written in `update()`,
- *     scaled by the mouth-wins factor.
- *   - **Blink** — `setValue('blink', w)`, written in `update()`; the timing
- *     comes from the shared `BlinkScheduler` (`src/blink.ts`, 0.6.0): close
- *     80 ms, hold 70 ms, open 170 ms, varied intervals and occasional double
- *     blinks; skipped when the model has no `blink` expression.
- *   - **Mouth (viseme channel)** — only the five VRM 1.0 viseme presets
- *     (`aa`, `ih`, `ou`, `ee`, `oh`) and a manifest `viseme_map` target are
- *     ever written. `sil` with no manifest mapping is silence (all viseme
- *     weights → 0), whatever the amplitude. Written in `setSpeaking()`, which
+ *   - **Expression (pose channel)** — a manifest `expressions[key]` entry with
+ *     raw morphs is composed through `VrmFaceChannel` (`face.ts`), scaled by
+ *     the engine intensity unless `scaleWithIntensity: false`; its mouth group
+ *     yields to an active viseme while eyes and brows stay. Resolution order
+ *     is `expressions[key]`, legacy `expression_map`, `VRM_EMOTION_ALIASES`,
+ *     then a VRM preset name. An expression resolved to a file preset (a
+ *     preset-only entry, `expression_map`, alias or preset name) keeps the
+ *     0.4.0 manager path and its `1 - 0.5 × mouthWeight` halving.
+ *   - **Blink** — the shared `BlinkScheduler` (`src/blink.ts`, 0.6.0), with
+ *     optional manifest `interval`/`duration`; `blink.morphs` writes raw morphs
+ *     through the face channel instead of the `blink` preset, and an active
+ *     expression with `blink: "none"` suspends the scheduler. While the face
+ *     channel reports the eyes closed (0.12.2) a running blink is released at
+ *     once and no blink starts; when the eyes open the scheduler resumes with
+ *     a fresh first delay. Open eyes keep the blink additive.
+ *   - **Mouth (viseme channel)** — `visemes[viseme]` (raw morphs and/or a
+ *     preset), else a legacy `viseme_map` target, else the five VRM 1.0 vowel
+ *     presets / vowel fallback. `sil` is closed unless mapped. `setSpeaking()`
  *     never writes an emotion or blink preset; `update()` never writes a
  *     viseme preset.
  *
  * ## Mouth wins
  *
- * Where the rig sums morph weights, an open mouth would add to the emotion
- * weight. The emotion weight actually applied is therefore scaled by
- * `1 - 0.5 × mouthWeight`, where `mouthWeight` is the largest viseme weight
- * currently applied (from the previous `setSpeaking()`).
+ * For a file-preset expression the manager weight is scaled by
+ * `1 - 0.5 × mouthWeight` (0.4.0 path). A composed expression instead scales
+ * only its mouth group's raw weights by `1 - mouthWeight`; eyes and brows stay.
  */
 
-import { BlinkScheduler } from "../../blink.js";
+import { BlinkScheduler, type BlinkSchedulerOptions } from "../../blink.js";
 import {
   VRM1_VISEME_PRESETS,
   envelopeStep,
@@ -47,11 +51,23 @@ import {
   type EnvelopeOptions,
   type Viseme,
 } from "../../viseme.js";
+import {
+  VrmFaceChannel,
+  blendGradeWeights,
+  classifyFaceMorph,
+  type VrmFaceGroupWeights,
+} from "./face.js";
+import type {
+  VrmBlinkSpec,
+  VrmExpressionSpec,
+  VrmVisemeSpec,
+} from "./manifest.js";
 import type {
   VrmBoneNodeLike,
   VrmExpressionManagerLike,
   VrmHumanoidLike,
   VrmLike,
+  VrmNodeLike,
 } from "./runtime.js";
 
 /** Rotation axes used by the pose tables. */
@@ -90,6 +106,25 @@ export interface VrmMotionOptions {
   expressionMap?: Record<string, string>;
   /** Canonical viseme -> variant-native expression name from the loaded manifest. */
   visemeMap?: Record<string, string>;
+  /** Parsed manifest expression grammar (0.11.0); a Map or a plain record. */
+  expressions?: ReadonlyMap<string, VrmExpressionSpec> | Record<string, VrmExpressionSpec>;
+  /** Parsed manifest viseme grammar (0.11.0); a Map or a plain record. */
+  visemes?: ReadonlyMap<string, VrmVisemeSpec> | Record<string, VrmVisemeSpec>;
+  /** Parsed manifest blink block (0.11.0). */
+  blink?: VrmBlinkSpec | null;
+  /** Model root whose meshes carry the raw morph targets (`morphTargetDictionary`). */
+  root?: VrmNodeLike | null;
+}
+
+function grammarMap<T>(
+  value: ReadonlyMap<string, T> | Record<string, T> | undefined,
+): ReadonlyMap<string, T> {
+  if (!value) return new Map();
+  if (value instanceof Map) return value;
+  if (typeof value === "object") {
+    return new Map(Object.entries(value as Record<string, T>));
+  }
+  return new Map();
 }
 
 /** Motion diagnostics reported by `VrmAdapter.getDiagnostics().motion`. */
@@ -231,6 +266,11 @@ function clamp01(value: number): number {
   return value;
 }
 
+function expressionIntensityOf(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return 1;
+  return clamp01(value);
+}
+
 interface IdleTrackEntry {
   axis: VrmRotationAxis;
   amplitudeRad: number;
@@ -252,6 +292,11 @@ export class VrmMotionRig {
   private readonly expressionManager: VrmExpressionManagerLike | null;
   private readonly expressionMap: Record<string, string>;
   private readonly visemeMap: Record<string, string>;
+  private readonly expressions: ReadonlyMap<string, VrmExpressionSpec>;
+  private readonly visemes: ReadonlyMap<string, VrmVisemeSpec>;
+  private readonly blinkSpec: VrmBlinkSpec | null;
+  private readonly face: VrmFaceChannel | null;
+  private readonly missingMorphs: string[];
 
   private readonly tracks: MotionTrack[];
   private readonly hasRestPose: boolean;
@@ -268,24 +313,39 @@ export class VrmMotionRig {
   private readonly visemeIndex = new Map<string, number>();
 
   private readonly hasBlink: boolean;
+  private readonly usesBlinkMorphs: boolean;
+  private readonly blinkMorphs: Record<string, number> | null;
   private readonly blinkScheduler: BlinkScheduler | null;
   private readonly envelopeOptions: EnvelopeOptions = { attackMs: 0, releaseMs: 0 };
 
   private elapsedSeconds = 0;
   private lastDtMs = 0;
   private mouthWeight = 0;
+  private rawVisemeMorphs: Record<string, number> | null = null;
+  private rawVisemeCurrent = 0;
 
   private expressionKey = "neutral";
   private activeExpressionPreset: string | null = null;
+  private activeComposed = false;
+  private expressionIntensity = 1;
   private expressionCrossfadeMs = 0;
+  private lastRuleKey: string | null = null;
+  private speakingActive = false;
 
   private blinkWeight = 0;
+  private blinkHostEnabled = true;
+  private expressionBlinkNone = false;
+  private expressionClosedEyes = false;
 
   constructor(vrm: VrmLike | null | undefined, options: VrmMotionOptions = {}) {
     const humanoid: VrmHumanoidLike | null = vrm?.humanoid ?? null;
     this.expressionManager = vrm?.expressionManager ?? null;
     this.expressionMap = options.expressionMap ?? {};
     this.visemeMap = options.visemeMap ?? {};
+    this.expressions = grammarMap(options.expressions);
+    this.visemes = grammarMap(options.visemes);
+    this.blinkSpec = options.blink ?? null;
+    this.face = options.root ? new VrmFaceChannel(options.root) : null;
 
     // --- bones: bind the rest and idle tables once -------------------------
     const nodeCache = new Map<string, VrmBoneNodeLike | null>();
@@ -357,6 +417,9 @@ export class VrmMotionRig {
     for (const key of Object.keys(this.expressionMap)) {
       addUnique(emotionNames, this.expressionMap[key]);
     }
+    for (const spec of this.expressions.values()) {
+      addUnique(emotionNames, spec.preset);
+    }
     this.emotionNames = emotionNames;
     this.emotionAvailable = emotionNames.map((name) => this.hasExpression(name));
     this.emotionCurrent = emotionNames.map(() => 0);
@@ -369,22 +432,64 @@ export class VrmMotionRig {
     for (const key of Object.keys(this.visemeMap)) {
       addUnique(visemeNames, this.visemeMap[key]);
     }
+    for (const spec of this.visemes.values()) {
+      addUnique(visemeNames, spec.preset);
+    }
     this.visemeNames = visemeNames;
     this.visemeAvailable = visemeNames.map((name) => this.hasExpression(name));
     this.visemeCurrent = visemeNames.map(() => 0);
     visemeNames.forEach((name, index) => this.visemeIndex.set(name, index));
 
+    // --- referenced raw morphs (missing names become load issues) -------------
+    const required: string[] = [];
+    for (const spec of this.expressions.values()) {
+      required.push(...Object.keys(spec.morphs), ...Object.keys(spec.mouth));
+    }
+    for (const spec of this.visemes.values()) {
+      required.push(...Object.keys(spec.morphs));
+    }
+    this.blinkMorphs = this.blinkSpec?.morphs ?? null;
+    this.usesBlinkMorphs = this.blinkSpec !== null && this.blinkSpec.morphs !== null;
+    if (this.blinkMorphs) required.push(...Object.keys(this.blinkMorphs));
+    if (this.face) {
+      this.missingMorphs = this.face.missingMorphs(required);
+    } else {
+      this.missingMorphs = [...new Set(required)];
+    }
+
     // --- blink ----------------------------------------------------------------
     // The shared stage blink scheduler (0.6.0): varied intervals, double blink
-    // and the 80/70/170 ms curve. Only created when the model has a `blink`
-    // expression, so the random source is never consumed otherwise.
-    this.hasBlink =
-      this.expressionManager !== null &&
-      typeof this.expressionManager.setValue === "function" &&
-      this.hasExpression("blink");
-    this.blinkScheduler = this.hasBlink
-      ? new BlinkScheduler({ random: options.random })
-      : null;
+    // and the 80/70/170 ms curve. `blink.morphs` replaces the `blink` preset;
+    // `blink.interval` and `blink.duration` tune the shared scheduler. Only
+    // created when there is something to blink, so the random source is never
+    // consumed otherwise.
+    const hasBlinkMorphTarget =
+      this.blinkMorphs !== null &&
+      this.face !== null &&
+      Object.keys(this.blinkMorphs).some((name) => this.face!.hasMorph(name));
+    this.hasBlink = this.usesBlinkMorphs
+      ? hasBlinkMorphTarget
+      : this.expressionManager !== null &&
+        typeof this.expressionManager.setValue === "function" &&
+        this.hasExpression("blink");
+    if (this.hasBlink) {
+      const schedulerOptions: BlinkSchedulerOptions = { random: options.random };
+      if (this.blinkSpec?.interval) {
+        schedulerOptions.intervalMs = [
+          this.blinkSpec.interval[0] * 1000,
+          this.blinkSpec.interval[1] * 1000,
+        ];
+      }
+      if (typeof this.blinkSpec?.duration === "number") {
+        schedulerOptions.durationMs = this.blinkSpec.duration;
+      }
+      this.blinkScheduler = new BlinkScheduler(schedulerOptions);
+    } else {
+      this.blinkScheduler = null;
+    }
+
+    // A composed `neutral` expression is the model's starting face.
+    if (this.expressions.has("neutral")) this.setExpression("neutral", 0, 1);
   }
 
   /**
@@ -392,7 +497,11 @@ export class VrmMotionRig {
    * bones, smooth and apply the expression weights (scaled by mouth weight),
    * and advance/write the blink weight. Never writes a viseme preset.
    */
-  update(dtMs: number): void {
+  update(dtMs: number, options: { speaking?: boolean } = {}): void {
+    if (typeof options.speaking === "boolean") {
+      this.speakingActive = options.speaking;
+      this.face?.setSpeakingActive(this.speakingActive);
+    }
     const dt = typeof dtMs === "number" && Number.isFinite(dtMs) ? Math.max(0, dtMs) : 0;
     this.lastDtMs = dt;
     this.elapsedSeconds += dt / 1000;
@@ -438,8 +547,41 @@ export class VrmMotionRig {
       this.emotionCurrent[i] = next;
     }
 
+    this.syncBlinkEnabled();
     this.updateBlink(dt);
+    if (this.face) {
+      this.face.setMouthYield(this.mouthWeight);
+      this.face.setVisemeMorphs(this.rawVisemeMorphs, this.rawVisemeCurrent);
+      this.face.setBlinkMorphs(this.usesBlinkMorphs ? this.blinkMorphs : null, this.blinkWeight);
+      this.face.update(dt, { speaking: this.speakingActive });
+      this.face.apply();
+    }
+    // The closing-eyes budget may have been spent in face.update(); sync so
+    // the scheduler resumes at the moment the eyes open again.
+    this.syncBlinkEnabled();
     this.applyExpressionAndBlink();
+  }
+
+  /**
+   * Re-apply the raw morph-target layer after the VRM's own update (the
+   * expression manager clears and reapplies its bound presets there).
+   */
+  applyFace(): void {
+    this.face?.apply(true);
+  }
+
+  /** Reference a raw morph missing from the model at load (deduplicated). */
+  getMissingMorphNames(): string[] {
+    return [...this.missingMorphs];
+  }
+
+  private syncBlinkEnabled(): void {
+    const closed = this.face !== null && this.face.hasClosedEyes();
+    const freshFirstDelay = this.expressionClosedEyes && !closed;
+    this.expressionClosedEyes = closed;
+    const active = this.blinkHostEnabled && !this.expressionBlinkNone && !closed;
+    this.blinkScheduler?.setEnabled(active, { freshFirstDelay });
+    if (!active) this.blinkWeight = 0;
   }
 
   /**
@@ -447,53 +589,160 @@ export class VrmMotionRig {
    * schedule at once and leaves the face as it is (no blink weight).
    */
   setBlinkEnabled(enabled: boolean): void {
-    this.blinkScheduler?.setEnabled(enabled);
-    if (!enabled) this.blinkWeight = 0;
+    this.blinkHostEnabled = enabled === true;
+    this.syncBlinkEnabled();
+  }
+
+  /** Speaking-window state for the closing-eyes rule (0.12.0). */
+  setSpeakingActive(active: boolean): void {
+    this.speakingActive = active === true;
+    this.face?.setSpeakingActive(this.speakingActive);
+    this.syncBlinkEnabled();
+  }
+
+  /** Alias for `setSpeakingActive`. */
+  setSpeakingWindow(active: boolean): void {
+    this.setSpeakingActive(active);
   }
 
   /**
-   * Pose channel: blend toward the preset for `key` within `crossfadeMs`
-   * (`<= 0` snaps). The preset is `expression_map[key]` when it names an
-   * existing expression, else the alias in `VRM_EMOTION_ALIASES[key]` when it
-   * exists on the model, else `key` itself when it is one of the five emotion
-   * presets; `neutral` and every other key mean no preset (all weights → 0).
+   * Expression (pose) channel: blend toward `key` within `crossfadeMs`
+   * (`<= 0` snaps), at the engine `intensity` (0..1, default 1). A manifest
+   * `expressions[key]` entry with raw morphs composes through the face
+   * channel, and a `grades` entry blends its neighbouring grades through the
+   * face channel; a preset-only entry, `expression_map`, an alias or a plain
+   * preset name keeps the 0.4.0 preset path.
    */
-  setExpression(key: string, crossfadeMs: number): void {
+  setExpression(key: string, crossfadeMs: number, intensity = 1): void {
     const requested = typeof key === "string" && key.trim() !== "" ? key : "neutral";
+    const level = expressionIntensityOf(intensity);
+    const keyChanged = this.lastRuleKey !== requested;
+    this.lastRuleKey = requested;
     this.expressionKey = requested;
-    const targetIndex = this.resolveExpressionTarget(requested);
-    this.activeExpressionPreset =
-      targetIndex >= 0 ? (this.emotionNames[targetIndex] ?? null) : null;
+    this.expressionIntensity = level;
     this.expressionCrossfadeMs =
       typeof crossfadeMs === "number" && Number.isFinite(crossfadeMs)
         ? Math.max(0, crossfadeMs)
         : 0;
+
+    const spec = this.expressions.get(requested) ?? null;
+    let targetIndex = -1;
+    let targetWeight = 1;
+    let presetTargets: number[] | null = null;
+
+    if (spec && Array.isArray(spec.grades)) {
+      const grades = spec.grades;
+      this.activeComposed = true;
+      const gradeWeights = blendGradeWeights(grades, level);
+      const factor = spec.scaleWithIntensity ? level : 1;
+      presetTargets = this.emotionNames.map(() => 0);
+      let dominantPreset: string | null = null;
+      let dominantWeight = 0;
+      for (let index = 0; index < grades.length; index += 1) {
+        const grade = grades[index]!;
+        const blend = gradeWeights[index] ?? 0;
+        if (grade.preset === null || blend <= 0) continue;
+        const presetIndex = this.findEmotionIndex(grade.preset);
+        if (presetIndex < 0) continue;
+        const weight = Math.min(1, (presetTargets[presetIndex] ?? 0) + blend * factor);
+        presetTargets[presetIndex] = weight;
+        if (weight > dominantWeight) {
+          dominantWeight = weight;
+          dominantPreset = this.emotionNames[presetIndex] ?? null;
+        }
+      }
+      this.activeExpressionPreset = dominantPreset;
+      this.face?.setGradedExpression(grades, {
+        intensity: level,
+        scaleWithIntensity: spec.scaleWithIntensity,
+        crossfadeMs: this.expressionCrossfadeMs,
+        resetRule: keyChanged,
+        speaking: this.speakingActive,
+      });
+      this.expressionBlinkNone = spec.blink === "none";
+    } else if (spec) {
+      if (spec.composed) {
+        this.activeComposed = true;
+        const presetIndex =
+          spec.preset !== null ? this.findEmotionIndex(spec.preset) : -1;
+        targetIndex = presetIndex;
+        targetWeight = spec.scaleWithIntensity ? level : 1;
+        const weights: VrmFaceGroupWeights = { eyes: {}, brows: {}, mouth: {} };
+        for (const [name, weight] of Object.entries(spec.morphs)) {
+          const group = classifyFaceMorph(name, "eyes");
+          weights[group][name] = (weights[group][name] ?? 0) + weight;
+        }
+        for (const [name, weight] of Object.entries(spec.mouth)) {
+          weights.mouth[name] = (weights.mouth[name] ?? 0) + weight;
+        }
+        this.face?.setExpression(weights, {
+          intensity: level,
+          scaleWithIntensity: spec.scaleWithIntensity,
+          crossfadeMs: this.expressionCrossfadeMs,
+        });
+      } else {
+        this.activeComposed = false;
+        targetIndex =
+          spec.preset !== null ? this.findEmotionIndex(spec.preset) : -1;
+        targetWeight = 1;
+        this.face?.clearExpression(this.expressionCrossfadeMs);
+      }
+      this.expressionBlinkNone = spec.blink === "none";
+    } else {
+      this.activeComposed = false;
+      targetIndex = this.resolveExpressionTarget(requested);
+      targetWeight = 1;
+      this.face?.clearExpression(this.expressionCrossfadeMs);
+      this.expressionBlinkNone = false;
+    }
+
+    if (!presetTargets) {
+      this.activeExpressionPreset =
+        targetIndex >= 0 ? (this.emotionNames[targetIndex] ?? null) : null;
+    }
     for (let i = 0; i < this.emotionNames.length; i += 1) {
-      const target = i === targetIndex ? 1 : 0;
+      const target = presetTargets
+        ? (presetTargets[i] ?? 0)
+        : i === targetIndex
+          ? targetWeight
+          : 0;
       this.emotionTarget[i] = target;
       if (this.expressionCrossfadeMs <= 0) this.emotionCurrent[i] = target;
     }
+    this.syncBlinkEnabled();
   }
 
   /**
    * Mouth channel: drive `viseme` at `amplitude` (clamped 0..1) with ~40 ms
    * attack / ~120 ms release smoothing; `viseme === null` closes every viseme.
-   * The preset is `viseme_map[viseme]` when it names an existing expression,
-   * else the core's `toVrm1Preset(viseme)`. `sil` with no manifest mapping is
-   * silence (every viseme weight → 0) regardless of amplitude. Never writes an
+   * Resolution is `visemes[viseme]` (raw morphs and/or a preset), else a legacy
+   * `viseme_map` target, else the core's `toVrm1Preset(viseme)`. `sil` with no
+   * manifest mapping is silence regardless of amplitude. Never writes an
    * emotion preset.
    */
   setSpeaking(viseme: Viseme | null, amplitude: number): void {
     let targetIndex = -1;
-    let weight = 0;
+    let rawTarget = 0;
+    let resolution: { targetIndex: number; rawMorphs: Record<string, number> | null } = {
+      targetIndex: -1,
+      rawMorphs: null,
+    };
     if (viseme !== null && viseme !== undefined) {
-      targetIndex = this.resolveVisemeTarget(viseme);
-      if (targetIndex >= 0) {
-        weight =
-          typeof amplitude === "number" && Number.isFinite(amplitude)
-            ? Math.min(1, Math.max(0, amplitude))
-            : 0;
-      }
+      resolution = this.resolveViseme(viseme);
+      targetIndex = resolution.targetIndex;
+    }
+    const amplitudeValue =
+      typeof amplitude === "number" && Number.isFinite(amplitude)
+        ? Math.min(1, Math.max(0, amplitude))
+        : 0;
+    const weight =
+      targetIndex >= 0 || resolution.rawMorphs !== null ? amplitudeValue : 0;
+    if (viseme !== null && viseme !== undefined && amplitudeValue > 0) {
+      this.speakingActive = true;
+    }
+    if (resolution.rawMorphs !== null) {
+      this.rawVisemeMorphs = resolution.rawMorphs;
+      rawTarget = weight;
     }
 
     const dt = this.lastDtMs;
@@ -507,7 +756,23 @@ export class VrmMotionRig {
       this.visemeCurrent[i] = next;
       if (next > mouthWeight) mouthWeight = next;
     }
+
+    let nextRaw = envelopeStep(this.rawVisemeCurrent, rawTarget, dt, MOUTH_ENVELOPE);
+    if (Math.abs(nextRaw - rawTarget) < 1e-4) nextRaw = rawTarget;
+    else if (nextRaw < 1e-4 && rawTarget === 0) nextRaw = 0;
+    this.rawVisemeCurrent = nextRaw;
+    if (nextRaw === 0 && resolution.rawMorphs === null) this.rawVisemeMorphs = null;
+    if (nextRaw > mouthWeight) mouthWeight = nextRaw;
     this.mouthWeight = mouthWeight;
+
+    if (this.face) {
+      this.face.setSpeakingActive(this.speakingActive);
+      this.syncBlinkEnabled();
+      this.face.setMouthYield(this.mouthWeight);
+      this.face.setVisemeMorphs(this.rawVisemeMorphs, this.rawVisemeCurrent);
+      this.face.setBlinkMorphs(this.usesBlinkMorphs ? this.blinkMorphs : null, this.blinkWeight);
+      this.face.apply();
+    }
 
     const manager = this.expressionManager;
     if (!manager || typeof manager.setValue !== "function") return;
@@ -532,6 +797,11 @@ export class VrmMotionRig {
   /** The last requested expression key (`"neutral"` initially). */
   getExpressionKey(): string {
     return this.expressionKey;
+  }
+
+  /** The last intensity passed to `setExpression` (0..1). */
+  getExpressionIntensity(): number {
+    return this.expressionIntensity;
   }
 
   /** The active expression preset, or `null` when no emotion preset applies. */
@@ -601,19 +871,32 @@ export class VrmMotionRig {
     return -1;
   }
 
-  private resolveVisemeTarget(viseme: Viseme): number {
-    if (typeof viseme !== "string") return -1;
+  private resolveViseme(viseme: Viseme): {
+    targetIndex: number;
+    rawMorphs: Record<string, number> | null;
+  } {
+    if (typeof viseme !== "string") return { targetIndex: -1, rawMorphs: null };
+    const spec = this.visemes.get(viseme);
+    if (spec) {
+      const targetIndex =
+        spec.preset !== null ? this.findVisemeIndex(spec.preset) : -1;
+      const rawMorphs = Object.keys(spec.morphs).length > 0 ? spec.morphs : null;
+      return { targetIndex, rawMorphs };
+    }
     if (Object.prototype.hasOwnProperty.call(this.visemeMap, viseme)) {
       const mapped = this.visemeMap[viseme];
       if (typeof mapped === "string" && mapped.trim() !== "") {
         const mappedIndex = this.findVisemeIndex(mapped.trim());
-        if (mappedIndex >= 0) return mappedIndex;
+        if (mappedIndex >= 0) return { targetIndex: mappedIndex, rawMorphs: null };
       }
     }
     // Silence closes the mouth: unlike the vowel fallback of `toVrm1Preset`,
     // `sil` never opens it, whatever the amplitude.
-    if (viseme === "sil") return -1;
-    return this.findVisemeIndex(toVrm1Preset(viseme));
+    if (viseme === "sil") return { targetIndex: -1, rawMorphs: null };
+    return {
+      targetIndex: this.findVisemeIndex(toVrm1Preset(viseme)),
+      rawMorphs: null,
+    };
   }
 
   private updateBlink(dtMs: number): void {
@@ -636,7 +919,9 @@ export class VrmMotionRig {
   private applyExpressionAndBlink(): void {
     const manager = this.expressionManager;
     if (!manager || typeof manager.setValue !== "function") return;
-    const scale = 1 - 0.5 * this.mouthWeight;
+    // A composed expression yields only its raw mouth group in the face
+    // channel; the 0.4.0 whole-emotion halving stays on the preset path.
+    const scale = this.activeComposed ? 1 : 1 - 0.5 * this.mouthWeight;
     for (let i = 0; i < this.emotionNames.length; i += 1) {
       if (this.emotionAvailable[i] !== true) continue;
       const name = this.emotionNames[i];
@@ -648,7 +933,7 @@ export class VrmMotionRig {
         // A rig rejecting a write must not break the frame.
       }
     }
-    if (this.hasBlink) {
+    if (this.hasBlink && !this.usesBlinkMorphs) {
       try {
         manager.setValue("blink", clamp01(this.blinkWeight));
       } catch {

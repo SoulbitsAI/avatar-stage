@@ -133,7 +133,13 @@ export interface CharacterExpressionPayload {
   /** `"turn"` for the per-turn classifier, `"idle"` for a registry when-rule. */
   source?: string;
   // Ekman8 telemetry (populated when the emotion engine is available).
+  /** Dominant emotion name; the core keeps it as `expression.dominantEmotion`. */
   dominant_emotion?: string;
+  /**
+   * Dominant emotion intensity on the engine's 0..10 scale (D303); the core
+   * keeps `dominant_intensity / 10` clamped to 0..1 as `expression.intensity`
+   * (1 when absent).
+   */
   dominant_intensity?: number;
   intensity_label?: string;
   emotion_intensities?: Record<string, number>;

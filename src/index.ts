@@ -83,6 +83,7 @@ export {
   BLINK_INTERVAL_MIN_MS,
   BLINK_OPEN_MS,
   BlinkScheduler,
+  type BlinkEnableOptions,
   type BlinkSchedulerOptions,
   type BlinkUpdate,
   type BlinkUpdateOptions,

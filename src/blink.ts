@@ -42,6 +42,17 @@ export interface BlinkSchedulerOptions {
   random?: () => number;
   /** Initial switch state (default `true`). */
   enabled?: boolean;
+  /**
+   * Optional regular blink interval bounds in ms (`[min, max]`, 0.11.0);
+   * when set they also bound the first blink delay. Omitted: the shared
+   * defaults (first 1.5-4 s, after a blink 2.5-6 s).
+   */
+  intervalMs?: readonly [number, number];
+  /**
+   * Optional whole blink curve duration in ms (0.11.0). The three phases keep
+   * the shared 80:70:170 proportions. Omitted: `BLINK_DURATION_MS` (320 ms).
+   */
+  durationMs?: number;
 }
 
 /** Per-step state facts for the stage/adapters. */
@@ -62,10 +73,29 @@ export interface BlinkUpdate {
   triggerAt: number | null;
 }
 
+/** Options for `BlinkScheduler.setEnabled` (0.12.2). */
+export interface BlinkEnableOptions {
+  /**
+   * When re-enabling, schedule a fresh first delay (the 1.5 to 4 s first-delay
+   * bounds, or the manifest interval bounds) as after a start, instead of a
+   * regular interval.
+   */
+  freshFirstDelay?: boolean;
+}
+
 /** The blink scheduler: timing, double blinks, weight curve and the switch. */
 export class BlinkScheduler {
   private readonly random: () => number;
   private enabled: boolean;
+
+  private readonly firstMinMs: number;
+  private readonly firstMaxMs: number;
+  private readonly intervalMinMs: number;
+  private readonly intervalMaxMs: number;
+  private readonly durationMs: number;
+  private readonly closeMs: number;
+  private readonly holdMs: number;
+  private readonly openMs: number;
 
   /** Scheduler time in ms (advanced only by `update` while active). */
   private nowMs = 0;
@@ -80,6 +110,40 @@ export class BlinkScheduler {
     this.random =
       typeof options.random === "function" ? options.random : () => Math.random();
     this.enabled = options.enabled !== false;
+
+    const interval = options.intervalMs;
+    const hasInterval =
+      Array.isArray(interval) &&
+      interval.length >= 2 &&
+      typeof interval[0] === "number" &&
+      typeof interval[1] === "number" &&
+      Number.isFinite(interval[0]) &&
+      Number.isFinite(interval[1]) &&
+      interval[0] >= 0 &&
+      interval[1] >= interval[0];
+    this.intervalMinMs = hasInterval ? interval[0] : BLINK_INTERVAL_MIN_MS;
+    this.intervalMaxMs = hasInterval ? interval[1] : BLINK_INTERVAL_MAX_MS;
+    this.firstMinMs = hasInterval ? interval[0] : BLINK_FIRST_MIN_MS;
+    this.firstMaxMs = hasInterval ? interval[1] : BLINK_FIRST_MAX_MS;
+
+    const duration =
+      typeof options.durationMs === "number" &&
+      Number.isFinite(options.durationMs) &&
+      options.durationMs > 0
+        ? options.durationMs
+        : BLINK_DURATION_MS;
+    this.durationMs = duration;
+    if (duration === BLINK_DURATION_MS) {
+      this.closeMs = BLINK_CLOSE_MS;
+      this.holdMs = BLINK_HOLD_MS;
+      this.openMs = BLINK_OPEN_MS;
+    } else {
+      const scale = duration / BLINK_DURATION_MS;
+      this.closeMs = BLINK_CLOSE_MS * scale;
+      this.holdMs = BLINK_HOLD_MS * scale;
+      this.openMs = Math.max(0, duration - this.closeMs - this.holdMs);
+    }
+
     if (this.enabled) this.nextBlinkAtMs = this.sampleFirstDelay();
   }
 
@@ -99,7 +163,7 @@ export class BlinkScheduler {
     let triggerAt: number | null = null;
     if (this.nextBlinkAtMs !== null && this.nowMs >= this.nextBlinkAtMs) {
       let startAt = this.nextBlinkAtMs;
-      if (this.nowMs - startAt > BLINK_INTERVAL_MAX_MS) {
+      if (this.nowMs - startAt > this.intervalMaxMs) {
         // A long gap (e.g. a hidden period without a flag): do not replay the
         // missed blinks; start one blink now.
         startAt = this.nowMs;
@@ -123,14 +187,18 @@ export class BlinkScheduler {
   }
 
   /** Turn the scheduler on or off. Disabling stops it at once (no blink). */
-  setEnabled(enabled: boolean): void {
+  setEnabled(enabled: boolean, options: BlinkEnableOptions = {}): void {
     const next = enabled === true;
     if (next === this.enabled) return;
     this.enabled = next;
     this.activeStartMs = null;
     this.secondOfDouble = false;
     if (next) {
-      this.nextBlinkAtMs = this.nowMs + this.sampleInterval();
+      // A fresh first delay resumes as after a start (0.12.2); the default
+      // keeps the existing regular-interval reschedule.
+      this.nextBlinkAtMs =
+        this.nowMs +
+        (options.freshFirstDelay === true ? this.sampleFirstDelay() : this.sampleInterval());
     } else {
       this.nextBlinkAtMs = null;
     }
@@ -154,15 +222,15 @@ export class BlinkScheduler {
   private weightAt(timeMs: number): number {
     if (this.activeStartMs === null) return 0;
     const elapsed = timeMs - this.activeStartMs;
-    if (elapsed >= BLINK_DURATION_MS) {
+    if (elapsed >= this.durationMs) {
       this.activeStartMs = null;
       return 0;
     }
     if (elapsed < 0) return 0;
-    if (elapsed < BLINK_CLOSE_MS) return elapsed / BLINK_CLOSE_MS;
-    if (elapsed < BLINK_CLOSE_MS + BLINK_HOLD_MS) return 1;
-    const open = elapsed - (BLINK_CLOSE_MS + BLINK_HOLD_MS);
-    return Math.max(0, 1 - open / BLINK_OPEN_MS);
+    if (this.closeMs > 0 && elapsed < this.closeMs) return elapsed / this.closeMs;
+    if (elapsed < this.closeMs + this.holdMs) return 1;
+    const open = elapsed - (this.closeMs + this.holdMs);
+    return Math.max(0, 1 - open / this.openMs);
   }
 
   private random01(): number {
@@ -179,13 +247,11 @@ export class BlinkScheduler {
   }
 
   private sampleFirstDelay(): number {
-    return BLINK_FIRST_MIN_MS + this.random01() * (BLINK_FIRST_MAX_MS - BLINK_FIRST_MIN_MS);
+    return this.firstMinMs + this.random01() * (this.firstMaxMs - this.firstMinMs);
   }
 
   private sampleInterval(): number {
-    return (
-      BLINK_INTERVAL_MIN_MS + this.random01() * (BLINK_INTERVAL_MAX_MS - BLINK_INTERVAL_MIN_MS)
-    );
+    return this.intervalMinMs + this.random01() * (this.intervalMaxMs - this.intervalMinMs);
   }
 
   private sampleDoubleGap(): number {

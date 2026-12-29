@@ -298,6 +298,50 @@ describe("frame loop", () => {
     expect(adapter.calls[0]?.payload).toMatchObject({ dtMs: 16 });
   });
 
+  it("hands intensity and dominantEmotion to the adapter with the expression key", async () => {
+    const { stage, adapter } = await created({ transitionMs: 300 });
+    stage.dispatch({
+      type: "AI_EXPRESSION_UPDATE",
+      payload: {
+        emotional_state: "happy",
+        facial_expression: "smile",
+        expression_key: "joy",
+        dominant_emotion: "joy",
+        dominant_intensity: 6,
+      },
+      t: 10,
+    });
+    stage.tick(10);
+    expect(stage.snapshot().expression).toMatchObject({
+      key: "joy",
+      intensity: 0.6,
+      dominantEmotion: "joy",
+    });
+    const transitions = adapter.calls.filter((call) => call.name === "transition");
+    expect(transitions.at(-1)?.payload).toMatchObject({
+      state: { expression: { key: "joy", intensity: 0.6, dominantEmotion: "joy" } },
+    });
+
+    adapter.calls.length = 0;
+    stage.dispatch({
+      type: "AI_EXPRESSION_UPDATE",
+      payload: {
+        emotional_state: "happy",
+        facial_expression: "smile",
+        expression_key: "joy",
+        dominant_emotion: "joy",
+        dominant_intensity: 3,
+      },
+      t: 20,
+    });
+    stage.tick(20);
+    // Same key, changed intensity: the adapter gets the new state (and a transition).
+    expect(adapter.calls.some((call) => call.name === "transition")).toBe(true);
+    expect(stage.snapshot().expression.intensity).toBe(0.3);
+    const update = adapter.calls.find((call) => call.name === "update");
+    expect(update?.payload).toMatchObject({ state: { expression: { intensity: 0.3 } } });
+  });
+
   it("composites the viseme after the pose on every frame", async () => {
     const { stage, adapter } = await created();
     stage.dispatch({ type: "host/playback", payload: { active: true } });

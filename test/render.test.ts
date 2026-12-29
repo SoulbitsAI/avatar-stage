@@ -773,6 +773,40 @@ describe("light directions", () => {
 });
 
 
+describe("built-in style follows the model (0.12.1, D309)", () => {
+  it("uses the built-in style only when style is absent", () => {
+    expect(resolveRenderSettings({}, "anime")).toEqual(resolveRenderSettings({ style: "anime" }));
+    expect(resolveRenderSettings(null, "anime")).toEqual(resolveRenderSettings({ style: "anime" }));
+    expect(resolveRenderSettings(undefined, "anime")).toEqual(
+      resolveRenderSettings({ style: "anime" }),
+    );
+    expect(resolveRenderSettings({ outline: { width: 0.7 } }, "anime")).toMatchObject({
+      style: "anime",
+      outline: { width: 0.7 },
+      shading: { type: "deepSmooth3" },
+      light: { shadows: "strong" },
+      tone: { mode: "neutral" },
+    });
+  });
+
+  it("lets an authored style win over the built-in style", () => {
+    expect(resolveRenderSettings({ style: "toon" }, "anime")).toEqual(
+      resolveRenderSettings({ style: "toon" }),
+    );
+    expect(resolveRenderSettings({ style: "pbr" }, "anime")).toEqual(
+      resolveRenderSettings({ style: "pbr" }),
+    );
+    expect(resolveRenderSettings({ style: "anime" }, "pbr")).toEqual(
+      resolveRenderSettings({ style: "anime" }),
+    );
+  });
+
+  it("keeps the pbr default for direct callers and for the pbr built-in style", () => {
+    expect(resolveRenderSettings({}, "pbr")).toEqual(DEFAULT_RENDER_SETTINGS);
+    expect(resolveRenderSettings({})).toEqual(DEFAULT_RENDER_SETTINGS);
+  });
+});
+
 describe("light.height positions (D297)", () => {
   it("keeps frontRight at (1,2,2) at the 40-degree default and moves it at another height", () => {
     expect(lightDirectionPosition("frontRight")).toEqual([1, 2, 2]);

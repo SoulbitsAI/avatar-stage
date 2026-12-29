@@ -3,7 +3,10 @@
  * tone mapping a host sends to the VRM adapter.
  *
  * Every field is optional. No `render`, `{}` or `null` means the built-in
- * defaults, which equal the 0.6.0 look exactly (Soft style, two lights).
+ * defaults, which equal the 0.6.0 look exactly (Soft style, two lights) unless
+ * the VRM adapter's model-derived built-in style applies (0.12.1, D309):
+ * `resolveRenderSettings(settings, builtInStyle)` uses `builtInStyle` when
+ * `style` is absent, and an authored `style` always wins.
  *
  * Two ways in:
  *
@@ -596,12 +599,22 @@ export function validateRenderSettings(value: unknown): RenderSettingsValidation
 /**
  * Resolve validated/partial settings against the built-in defaults. Invalid
  * fields are dropped silently here (use `validateRenderSettings` for issues).
+ *
+ * 0.12.1 (D309): `builtInStyle` overrides the built-in style when the settings
+ * do not author `style` (the VRM adapter passes the model-derived style:
+ * `"anime"` when the loaded model has at least one toon material, else
+ * `"pbr"`). An authored `style` always wins; the default stays Soft (`"pbr"`),
+ * so direct callers keep the 0.10.0 behaviour.
  */
 export function resolveRenderSettings(
   settings?: RenderSettings | null | unknown,
+  builtInStyle: RenderStyle = RENDER_DEFAULTS.style,
 ): ResolvedRenderSettings {
   const cleaned = validateRenderSettings(settings).settings;
-  const style = cleaned.style ?? RENDER_DEFAULTS.style;
+  const fallbackStyle = (RENDER_STYLES as readonly string[]).includes(builtInStyle)
+    ? builtInStyle
+    : RENDER_DEFAULTS.style;
+  const style = cleaned.style ?? fallbackStyle;
   const styleDefaults = RENDER_STYLE_DEFAULTS[style];
   return {
     style,

@@ -18,6 +18,7 @@ import type {
   VrmLike,
   VrmModelFormat,
   VrmModelLoadOptions,
+  VrmMaterialLike,
   VrmModelLoader,
   VrmNodeLike,
   VrmSkeletonLike,
@@ -54,6 +55,8 @@ export interface FakeNodeOptions {
   visible?: boolean;
   skinned?: boolean;
   skeleton?: FakeSkeleton | null;
+  /** Material(s) of the node (0.12.1: `isMToonMaterial` decides the built-in style). */
+  material?: VrmMaterialLike | VrmMaterialLike[] | null;
 }
 
 /** One fake scene node (three's `Object3D` / `SkinnedMesh` surface). */
@@ -64,6 +67,7 @@ export class FakeNode implements VrmNodeLike {
   parent: FakeNode | null = null;
   isSkinnedMesh: boolean;
   skeleton: FakeSkeleton | null;
+  material?: VrmMaterialLike | VrmMaterialLike[] | null;
   bindMatrix: unknown = { identity: true };
   bindCalls = 0;
 
@@ -72,6 +76,7 @@ export class FakeNode implements VrmNodeLike {
     this.visible = options.visible ?? true;
     this.isSkinnedMesh = options.skinned ?? false;
     this.skeleton = options.skeleton ?? null;
+    if (options.material !== undefined) this.material = options.material;
   }
 
   add(child: VrmNodeLike): void {
@@ -115,6 +120,27 @@ export class FakeNode implements VrmNodeLike {
     const list: FakeNode[] = [this];
     for (const child of this.children) list.push(...child.all());
     return list;
+  }
+}
+
+/** A fake morph-target mesh node (shape names + influence array, 0.11.0). */
+export class FakeMorphMesh extends FakeNode {
+  morphTargetDictionary: Record<string, number>;
+  morphTargetInfluences: number[];
+
+  constructor(name: string, morphNames: string[]) {
+    super(name, { skinned: true });
+    this.morphTargetDictionary = {};
+    this.morphTargetInfluences = [];
+    morphNames.forEach((morph, index) => {
+      this.morphTargetDictionary[morph] = index;
+      this.morphTargetInfluences.push(0);
+    });
+  }
+
+  value(name: string): number {
+    const index = this.morphTargetDictionary[name];
+    return index === undefined ? 0 : (this.morphTargetInfluences[index] ?? 0);
   }
 }
 

@@ -361,3 +361,314 @@ describe("manifest.render (0.7.0)", () => {
     ]);
   });
 });
+
+describe("manifest face grammar (0.11.0, 7-4a)", () => {
+  const assets = [modelAsset("m", "/api/avatar/assets/m")];
+
+  it("is empty when the manifest has no expressions, visemes or blink", () => {
+    const manifest = parseVrmManifest({ variant: "vrm", assets, manifest: {} });
+    expect(manifest.expressions.size).toBe(0);
+    expect(manifest.visemes.size).toBe(0);
+    expect(manifest.blink).toBeNull();
+    expect(manifest.issues).toEqual([]);
+  });
+
+  it("parses expressions, visemes and blink with typed defaults", () => {
+    const manifest = parseVrmManifest({
+      variant: "vrm",
+      assets,
+      manifest: {
+        expressions: {
+          joy: {
+            preset: "happy",
+            morphs: { "Eye Happy": 1, "Eyebrow Smug": 0.3 },
+            mouth: { "Mouth Happy (Broad)": 0.8 },
+            blink: "none",
+            head: { pitch: -4, yaw: 0, roll: 6 },
+            gaze: "user",
+            scaleWithIntensity: false,
+          },
+          neutral: { morphs: { "Eye Default": 1 } },
+        },
+        visemes: {
+          aa: { morphs: { "Mouth Big A": 1 } },
+          I: { preset: "ih" },
+        },
+        blink: { morphs: { "Eye Closed": 1 }, interval: [2, 6], duration: 220 },
+      },
+    });
+    expect(manifest.issues).toEqual([]);
+    expect(manifest.expressions.get("joy")).toEqual({
+      preset: "happy",
+      morphs: { "Eye Happy": 1, "Eyebrow Smug": 0.3 },
+      mouth: { "Mouth Happy (Broad)": 0.8 },
+      blink: "none",
+      head: { pitch: -4, yaw: 0, roll: 6 },
+      gaze: "user",
+      scaleWithIntensity: false,
+      composed: true,
+    });
+    expect(manifest.expressions.get("neutral")).toEqual({
+      preset: null,
+      morphs: { "Eye Default": 1 },
+      mouth: {},
+      blink: "additive",
+      head: null,
+      gaze: null,
+      scaleWithIntensity: true,
+      composed: true,
+    });
+    expect(manifest.visemes.get("aa")).toEqual({
+      preset: null,
+      morphs: { "Mouth Big A": 1 },
+    });
+    expect(manifest.visemes.get("I")).toEqual({ preset: "ih", morphs: {} });
+    expect(manifest.blink).toEqual({
+      morphs: { "Eye Closed": 1 },
+      interval: [2, 6],
+      duration: 220,
+    });
+  });
+
+  it("reports unknown fields as warnings and wrong types as issues while keeping valid parts", () => {
+    const manifest = parseVrmManifest({
+      variant: "vrm",
+      assets,
+      manifest: {
+        expressions: {
+          joy: {
+            morphs: { "Eye Happy": 1, "Bad Weight": "1", "Negative": -1 },
+            mouth: "nope",
+            blink: "sometimes",
+            head: { pitch: "up", yaw: 2, extra: true },
+            scaleWithIntensity: "yes",
+            mystery: 1,
+          },
+          broken: "nope",
+        },
+        visemes: {
+          aa: { morphs: { "Mouth Big A": 1 }, preset: 7, unknown: true },
+          bad: [],
+        },
+        blink: { morphs: { "Eye Closed": "one" }, interval: [5, 2], duration: -1, extra: 0 },
+      },
+    });
+    const codes = manifest.issues.map((issue) => issue.code);
+    expect(codes).toContain("unknown_field");
+    expect(codes).toContain("malformed_expressions");
+    expect(codes).toContain("malformed_visemes");
+    expect(codes).toContain("malformed_blink");
+    expect(manifest.issues.every((issue) => issue.severity === "warning")).toBe(true);
+    expect(manifest.issues.some((issue) => issue.path === "expressions.joy.mystery")).toBe(true);
+    expect(manifest.issues.some((issue) => issue.path === "expressions.joy.head.extra")).toBe(true);
+    expect(manifest.issues.some((issue) => issue.path === "expressions.joy.head.pitch")).toBe(true);
+    expect(manifest.issues.some((issue) => issue.path === "visemes.aa.unknown")).toBe(true);
+    expect(manifest.issues.some((issue) => issue.path === "blink.extra")).toBe(true);
+    expect(manifest.issues.some((issue) => issue.path === "expressions.joy.morphs.Bad Weight")).toBe(true);
+
+    expect(manifest.expressions.get("joy")).toMatchObject({
+      preset: null,
+      morphs: { "Eye Happy": 1 },
+      mouth: {},
+      blink: "additive",
+      head: { yaw: 2 },
+      gaze: null,
+      scaleWithIntensity: true,
+      composed: true,
+    });
+    expect(manifest.expressions.has("broken")).toBe(false);
+    expect(manifest.visemes.get("aa")).toEqual({ preset: null, morphs: { "Mouth Big A": 1 } });
+    expect(manifest.visemes.has("bad")).toBe(false);
+    expect(manifest.blink).toEqual({ morphs: {}, interval: null, duration: null });
+  });
+
+  it("parses graded expressions with defaults and no issues (0.12.0)", () => {
+    const manifest = parseVrmManifest({
+      variant: "vrm",
+      assets,
+      manifest: {
+        expressions: {
+          joy: {
+            grades: [
+              {
+                at: 0,
+                morphs: { "Eye Smiling": 1 },
+                mouth: { "Mouth Happy (Slight)": 1 },
+              },
+              {
+                at: 0.45,
+                preset: "relaxed",
+                morphs: { "Eye Happy": 1 },
+                mouth: { "Mouth Happy (Moderate)": 1 },
+              },
+              {
+                at: 0.75,
+                morphs: { "Eye Happy, Closed": 1, "Eyebrow Smug": 0.5 },
+                mouth: { "Mouth Happy (Broad)": 1 },
+                closesEyes: true,
+                eyesOpen: { "Eye Happy": 1 },
+                closedEyesMaxSeconds: 3,
+                closedEyesWhile: "always",
+              },
+            ],
+          },
+        },
+      },
+    });
+    expect(manifest.issues).toEqual([]);
+    const joy = manifest.expressions.get("joy");
+    expect(joy).toMatchObject({
+      preset: null,
+      morphs: {},
+      mouth: {},
+      blink: "additive",
+      head: null,
+      gaze: null,
+      scaleWithIntensity: false,
+      composed: true,
+    });
+    expect(joy?.grades).toEqual([
+      {
+        at: 0,
+        preset: null,
+        morphs: { "Eye Smiling": 1 },
+        mouth: { "Mouth Happy (Slight)": 1 },
+        closesEyes: false,
+        eyesOpen: null,
+        closedEyesMaxSeconds: 5,
+        closedEyesWhile: "speaking",
+      },
+      {
+        at: 0.45,
+        preset: "relaxed",
+        morphs: { "Eye Happy": 1 },
+        mouth: { "Mouth Happy (Moderate)": 1 },
+        closesEyes: false,
+        eyesOpen: null,
+        closedEyesMaxSeconds: 5,
+        closedEyesWhile: "speaking",
+      },
+      {
+        at: 0.75,
+        preset: null,
+        morphs: { "Eye Happy, Closed": 1, "Eyebrow Smug": 0.5 },
+        mouth: { "Mouth Happy (Broad)": 1 },
+        closesEyes: true,
+        eyesOpen: { "Eye Happy": 1 },
+        closedEyesMaxSeconds: 3,
+        closedEyesWhile: "always",
+      },
+    ]);
+  });
+
+  it("reports grade issues and enforces single-form/grades exclusivity (0.12.0)", () => {
+    const manifest = parseVrmManifest({
+      variant: "vrm",
+      assets,
+      manifest: {
+        expressions: {
+          bad: {
+            grades: [
+              {
+                at: 0.2,
+                closesEyes: "yes",
+                eyesOpen: "nope",
+                closedEyesMaxSeconds: -1,
+                closedEyesWhile: "never",
+                extra: 1,
+              },
+              { at: 0.2 },
+              "not an object",
+              { at: 1.5 },
+            ],
+          },
+          missingAt: { grades: [{ morphs: {} }] },
+          notArray: { grades: "nope" },
+          empty: { grades: [] },
+          tooMany: {
+            grades: [
+              { at: 0 },
+              { at: 0.2 },
+              { at: 0.4 },
+              { at: 0.6 },
+              { at: 0.8 },
+            ],
+          },
+          both: {
+            morphs: { "Eye Happy": 1 },
+            mouth: { "Mouth Happy (Broad)": 1 },
+            preset: "happy",
+            grades: [{ at: 0, morphs: { "Eye Smiling": 1 } }],
+          },
+        },
+      },
+    });
+    expect(manifest.issues.every((issue) => issue.severity === "warning")).toBe(true);
+    expect(manifest.issues.every((issue) => issue.code === "malformed_expressions" || issue.code === "unknown_field")).toBe(true);
+    expect(manifest.issues.map((issue) => issue.code)).toContain("unknown_field");
+    expect(manifest.issues.some((issue) => issue.path === "expressions.bad.grades[0].extra")).toBe(true);
+    expect(manifest.issues.some((issue) => issue.path === "expressions.bad.grades[0].closesEyes")).toBe(true);
+    expect(manifest.issues.some((issue) => issue.path === "expressions.bad.grades[0].eyesOpen")).toBe(true);
+    expect(manifest.issues.some((issue) => issue.path === "expressions.bad.grades[0].closedEyesMaxSeconds")).toBe(true);
+    expect(manifest.issues.some((issue) => issue.path === "expressions.bad.grades[0].closedEyesWhile")).toBe(true);
+    expect(manifest.issues.some((issue) => issue.path === "expressions.bad.grades[2]")).toBe(true);
+    expect(manifest.issues.some((issue) => issue.path === "expressions.bad.grades[3].at")).toBe(true);
+    expect(manifest.issues.some((issue) => issue.path === "expressions.bad.grades")).toBe(true);
+    expect(manifest.issues.some((issue) => issue.path === "expressions.bad.grades[0].at")).toBe(true);
+    expect(manifest.issues.some((issue) => issue.path === "expressions.missingAt.grades[0].at")).toBe(true);
+    expect(manifest.issues.some((issue) => issue.path === "expressions.notArray.grades")).toBe(true);
+    expect(manifest.issues.some((issue) => issue.path === "expressions.empty.grades")).toBe(true);
+    expect(manifest.issues.some((issue) => issue.path === "expressions.tooMany.grades")).toBe(true);
+    expect(manifest.issues.some((issue) => issue.path === "expressions.both")).toBe(true);
+
+    const bad = manifest.expressions.get("bad");
+    expect(bad?.grades).toHaveLength(2);
+    expect(bad?.grades?.[0]).toMatchObject({
+      at: 0.2,
+      closesEyes: false,
+      eyesOpen: null,
+      closedEyesMaxSeconds: 5,
+      closedEyesWhile: "speaking",
+    });
+    expect(manifest.expressions.get("missingAt")?.grades).toEqual([]);
+    expect(manifest.expressions.get("notArray")?.grades).toEqual([]);
+    expect(manifest.expressions.get("empty")?.grades).toEqual([]);
+    expect(manifest.expressions.get("tooMany")?.grades).toHaveLength(5);
+
+    const both = manifest.expressions.get("both");
+    expect(both).toMatchObject({
+      preset: null,
+      morphs: {},
+      mouth: {},
+      scaleWithIntensity: false,
+    });
+    expect(both?.grades).toEqual([
+      {
+        at: 0,
+        preset: null,
+        morphs: { "Eye Smiling": 1 },
+        mouth: {},
+        closesEyes: false,
+        eyesOpen: null,
+        closedEyesMaxSeconds: 5,
+        closedEyesWhile: "speaking",
+      },
+    ]);
+  });
+
+  it("treats malformed top-level blocks as warnings", () => {
+    const manifest = parseVrmManifest({
+      variant: "vrm",
+      assets,
+      manifest: { expressions: [], visemes: "aa", blink: 1 },
+    });
+    expect(manifest.expressions.size).toBe(0);
+    expect(manifest.visemes.size).toBe(0);
+    expect(manifest.blink).toBeNull();
+    expect(manifest.issues.map((issue) => issue.code)).toEqual([
+      "malformed_expressions",
+      "malformed_visemes",
+      "malformed_blink",
+    ]);
+  });
+});

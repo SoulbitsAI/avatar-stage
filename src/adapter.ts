@@ -20,6 +20,7 @@
 import type { AppearanceDocument } from "./document.js";
 import type { SetBlinkPayload, SetGarmentsPayload, SetRenderPayload } from "./events.js";
 import type { AvatarStageState } from "./reducer.js";
+import type { RenderStyle } from "./render.js";
 import type { StageHostEvent } from "./texture.js";
 import type { Viseme } from "./viseme.js";
 import type {
@@ -209,10 +210,19 @@ export interface StageAdapter {
   /**
    * Apply render settings to the mounted appearance without a remount (0.7.0):
    * `{ render: RenderSettings | null }`, latest wins. `null` (like `{}` or
-   * absent) means the built-in Soft look. Adapters without rendering settings
-   * (Rive, sheet) ignore it and never throw.
+   * absent) means the built-in look, which since 0.12.1 follows the model:
+   * Anime for a model with toon materials, else Soft. Adapters without
+   * rendering settings (Rive, sheet) ignore it and never throw.
    */
   setRender?(action: SetRenderPayload): void;
+
+  /**
+   * Effective built-in render style when render settings do not author
+   * `style` (0.12.1, D309): `"anime"` when the loaded model has at least one
+   * toon material, else `"pbr"`. Adapters that render no styles omit it. The
+   * stage mirrors the reported value into `snapshot().builtInStyle`.
+   */
+  getBuiltInStyle?(): RenderStyle | null;
 
   /**
    * Apply the view transform (0.2.0): a named manifest view (`"face"`,

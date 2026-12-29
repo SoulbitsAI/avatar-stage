@@ -54,6 +54,15 @@ export {
   type VrmRotationAxis,
 } from "./motion.js";
 export {
+  VrmFaceChannel,
+  blendGradeWeights,
+  classifyFaceMorph,
+  type VrmFaceExpressionOptions,
+  type VrmFaceGradeOptions,
+  type VrmFaceGroup,
+  type VrmFaceGroupWeights,
+} from "./face.js";
+export {
   VRM_VARIANT,
   fitsBodyArmature,
   parseArmatureSignature,
@@ -65,10 +74,15 @@ export {
   type OutfitState,
   type ParseVrmManifestOptions,
   type ParsedVrmAppearance,
+  type VrmBlinkSpec,
+  type VrmExpressionSpec,
+  type VrmGradeSpec,
+  type VrmHeadSpec,
   type VrmManifest,
   type VrmManifestIssue,
   type VrmManifestIssueCode,
   type VrmModelSource,
+  type VrmVisemeSpec,
 } from "./manifest.js";
 export {
   OUTLINE_PIXELS_PER_WIDTH,
@@ -91,6 +105,7 @@ export {
   defaultVrmViewportFactory,
   fitDirectionalShadowCamera,
   loadVrmModel,
+  modelHasToonMaterials,
   outlinePixelWidth,
   toonToonyFactor,
   type DirectionalShadowCameraFit,
@@ -107,6 +122,7 @@ export {
   type VrmHumanoidLike,
   type VrmLike,
   type VrmLog,
+  type VrmMaterialLike,
   type VrmModelFormat,
   type VrmModelLoadOptions,
   type VrmModelLoader,

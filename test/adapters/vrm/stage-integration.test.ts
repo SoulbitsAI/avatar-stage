@@ -205,6 +205,39 @@ describe("createStage + vrm adapter", () => {
     expect((stage.adapter as VrmAdapter).getDiagnostics().form).toBe("r");
   });
 
+  it("reports the effective built-in style in the stage snapshot (0.12.1)", async () => {
+    const loader = new FakeModelLoader();
+    const toonRoot = new FakeNode("ToonRoot");
+    toonRoot.add(new FakeNode("Body", { material: { isMToonMaterial: true } }));
+    const plainRoot = new FakeNode("PlainRoot");
+    loader.add("/api/avatar/assets/toon-model", { root: toonRoot });
+    loader.add("/api/avatar/assets/plain-model", { root: plainRoot });
+    const toonLook = resolvedLook({
+      id: "look-toon",
+      manifest: {},
+      assets: [modelAsset("toon-model", "/api/avatar/assets/toon-model")],
+    });
+    const plainLook = resolvedLook({
+      id: "look-plain",
+      manifest: {},
+      assets: [modelAsset("plain-model", "/api/avatar/assets/plain-model")],
+    });
+    stage = await createStage({
+      manifest: lookDocument({ look: toonLook }) as never,
+      transitionMs: 300,
+      now: () => 0,
+      adapterOptions: { loadModel: loader.load, createViewport: () => null, log: () => {} },
+    });
+    expect(stage.snapshot().builtInStyle).toBe("anime");
+    expect(stage.getState().builtInStyle).toBe("anime");
+    expect((stage.adapter as VrmAdapter).getDiagnostics().builtInStyle).toBe("anime");
+
+    await stage.loadAppearance(lookDocument({ look: plainLook }) as never);
+    expect(stage.snapshot().builtInStyle).toBe("pbr");
+    expect((stage.adapter as VrmAdapter).getDiagnostics().builtInStyle).toBe("pbr");
+    expect((stage.adapter as VrmAdapter).getDiagnostics().render.style).toBe("pbr");
+  });
+
   it("refuses a document whose look is another variant, before anything is mounted", async () => {
     const loader = new FakeModelLoader();
     const riveLook = resolvedLook({ id: "look-rive", variant: "rive", manifest: {} });

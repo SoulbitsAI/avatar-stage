@@ -47,6 +47,8 @@ describe("createInitialState", () => {
   it("starts neutral, idle and quiet", () => {
     const state = initial();
     expect(state.expression.key).toBe("neutral");
+    expect(state.expression.intensity).toBe(1);
+    expect(state.expression.dominantEmotion).toBeNull();
     expect(state.stance).toBeNull();
     expect(state.appearance).toBeNull();
     expect(state.speaking).toEqual({
@@ -75,12 +77,45 @@ describe("AI_EXPRESSION_UPDATE", () => {
       key: "joy",
       set: "character",
       source: "turn",
+      intensity: 0.72,
+      dominantEmotion: "joy",
       entityId: ENTITY,
       messageId: "0192f3c4-5d6e-7f80-9a1b-2c3d4e5f6072",
     });
     expect(state.stance).toBe("relaxed");
     expect(state.lastEventAt).toBe(1000);
     expect(state.warnings).toEqual([]);
+  });
+
+  it("keeps intensity on the 0..1 scale (D303) and dominantEmotion", () => {
+    const state = reduce(initial(), {
+      type: "AI_EXPRESSION_UPDATE",
+      payload: aiExpressionUpdateFull,
+      t: 1,
+    });
+    expect(state.expression.intensity).toBeCloseTo(0.72, 9);
+    expect(state.expression.dominantEmotion).toBe("joy");
+
+    const low = reduce(initial(), {
+      type: "AI_EXPRESSION_UPDATE",
+      payload: { ...aiExpressionUpdateFull, dominant_intensity: 0 },
+      t: 2,
+    });
+    expect(low.expression.intensity).toBe(0);
+    const high = reduce(initial(), {
+      type: "AI_EXPRESSION_UPDATE",
+      payload: { ...aiExpressionUpdateFull, dominant_intensity: 42 },
+      t: 3,
+    });
+    expect(high.expression.intensity).toBe(1);
+    const { dominant_intensity: _i, dominant_emotion: _e, ...legacy } = aiExpressionUpdateFull;
+    const absent = reduce(initial(), {
+      type: "AI_EXPRESSION_UPDATE",
+      payload: legacy,
+      t: 4,
+    });
+    expect(absent.expression.intensity).toBe(1);
+    expect(absent.expression.dominantEmotion).toBeNull();
   });
 
   it("degrades an unknown expression key to neutral with one warning", () => {
@@ -383,6 +418,8 @@ describe("stage/snapshot replay seed", () => {
     });
     expect(state.entityId).toBe(ENTITY);
     expect(state.expression.key).toBe("joy");
+    expect(state.expression.intensity).toBe(1);
+    expect(state.expression.dominantEmotion).toBeNull();
     expect(state.stance).toBe("relaxed");
     expect(state.appearance).toEqual({
       bindingId: "0192f3c4-5d6e-7f80-9a1b-2c3d4e5f6081",
@@ -395,6 +432,24 @@ describe("stage/snapshot replay seed", () => {
       reason: null,
     });
     expect(state.lastEventAt).toBe(10);
+  });
+
+  it("carries the anchor's intensity and dominantEmotion", () => {
+    const state = reduce(initial(), {
+      type: "stage/snapshot",
+      payload: {
+        ...avatarStateSnapshot,
+        current_expression: {
+          ...avatarStateSnapshot.current_expression!,
+          dominant_emotion: "joy",
+          dominant_intensity: 4,
+        },
+      },
+      t: 10,
+    });
+    expect(state.expression.key).toBe("joy");
+    expect(state.expression.intensity).toBe(0.4);
+    expect(state.expression.dominantEmotion).toBe("joy");
   });
 
   it("keeps neutral when the anchor is null", () => {

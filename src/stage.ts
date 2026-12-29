@@ -656,6 +656,22 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
   };
 
   /**
+   * Mirror the adapter's effective built-in style into `snapshot().builtInStyle`
+   * (0.12.1, D309). Adapters without styles report none; the host reads this
+   * as the avatar's own default style.
+   */
+  const syncBuiltInStyle = (): void => {
+    let reported: ReturnType<NonNullable<StageAdapter["getBuiltInStyle"]>> | null = null;
+    try {
+      reported = adapter?.getBuiltInStyle?.() ?? null;
+    } catch {
+      reported = null;
+    }
+    if (reported === state.builtInStyle) return;
+    state = { ...state, builtInStyle: reported };
+  };
+
+  /**
    * Remember a loaded appearance and re-resolve the view target against its
    * presets: a named target follows the new preset table; explicit geometry is
    * kept.
@@ -694,6 +710,7 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
       adapterViewTarget = cloneViewPreset(state.view.target);
       adapter?.setView(cloneViewPreset(state.view.target), { durationMs: 0 });
     }
+    syncBuiltInStyle();
   };
 
   /**
@@ -785,6 +802,7 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
     } catch (cause) {
       throw new StageError("mount_failed", "adapter failed to mount", { cause });
     }
+    syncBuiltInStyle();
   }
 
   /**
@@ -939,6 +957,7 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
       const poseChanged =
         appearanceChanged ||
         state.expression.key !== previous.expression.key ||
+        state.expression.intensity !== previous.expression.intensity ||
         state.stance !== previous.stance;
       if (poseChanged) {
         const reason: TransitionReason = appearanceChanged ? "appearance" : "expression";
@@ -1031,6 +1050,7 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
       } catch (cause) {
         throw new StageError("mount_failed", "adapter failed to mount", { cause });
       }
+      syncBuiltInStyle();
     },
     setSpeaking: (viseme, amplitude) => {
       emit({

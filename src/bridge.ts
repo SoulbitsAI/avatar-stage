@@ -26,6 +26,7 @@ import {
   type StageEvent,
 } from "./events.js";
 import type { AvatarStageState } from "./reducer.js";
+import type { RenderStyle } from "./render.js";
 import type { Viseme } from "./viseme.js";
 import type { ViewPreset, ViewSource } from "./view.js";
 
@@ -85,6 +86,12 @@ export interface WireStageState {
     source: ViewSource;
     override: boolean;
   };
+  /**
+   * Effective built-in render style (0.12.1, D309): `"anime"` for a model with
+   * at least one toon material, else `"pbr"`, or `null` when the variant
+   * reports none.
+   */
+  built_in_style: RenderStyle | null;
 }
 
 /** `stage/state` — render telemetry. */
@@ -216,6 +223,7 @@ export function toWireState(state: AvatarStageState): WireStageState {
       source: state.view.source,
       override: state.view.override,
     },
+    built_in_style: state.builtInStyle,
   };
 }
 

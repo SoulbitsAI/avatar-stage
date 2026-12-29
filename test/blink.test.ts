@@ -137,6 +137,31 @@ describe("BlinkScheduler timing", () => {
     expect(scheduler.update(1499).trigger).toBe(false);
     expect(scheduler.update(1).triggerAt).toBe(1500);
   });
+
+  it("takes custom interval bounds and a custom duration", () => {
+    let call = 0;
+    const scheduler = new BlinkScheduler({
+      random: () => (call++ === 0 ? 0.5 : 1),
+      intervalMs: [2000, 4000],
+      durationMs: 160,
+    });
+    expect(scheduler.update(2999).trigger).toBe(false);
+    // First delay uses the custom bounds: 2000 + 0.5 * 2000 = 3000 ms.
+    expect(scheduler.update(1)).toMatchObject({ trigger: true, triggerAt: 3000 });
+    // Duration 160 scales 80:70:170 to 40:35:85.
+    expect(scheduler.update(20).weight).toBeCloseTo(0.5, 9);
+    expect(scheduler.update(20).weight).toBe(1);
+    expect(scheduler.update(35).weight).toBe(1);
+    expect(scheduler.update(42.5).weight).toBeCloseTo(0.5, 9);
+    expect(scheduler.update(42.5).weight).toBe(0);
+    // random 1: regular interval uses the custom max (4000).
+    let nextTrigger: number | null = null;
+    for (let t = 0; t < 4100; t += 10) {
+      const step = scheduler.update(10);
+      if (step.trigger) nextTrigger = step.triggerAt;
+    }
+    expect(nextTrigger).toBe(7000);
+  });
 });
 
 describe("BlinkScheduler weight curve", () => {
@@ -200,6 +225,19 @@ describe("BlinkScheduler paused, hidden and switch", () => {
     const started = scheduler.update(10);
     expect(started.trigger).toBe(true);
     expect(started.triggerAt).toBe(7000);
+  });
+
+  it("can re-enable with a fresh first delay instead of a regular interval (0.12.2)", () => {
+    // random 0.5: first delay 1500 + 0.5*2500 = 2750; regular 2500 + 0.5*3500 = 4250.
+    const scheduler = new BlinkScheduler({ random: () => 0.5 });
+    scheduler.update(1000);
+    scheduler.setEnabled(false);
+    scheduler.setEnabled(true, { freshFirstDelay: true });
+    scheduler.update(2_749);
+    expect(scheduler.getWeight()).toBe(0);
+    const started = scheduler.update(1);
+    expect(started.trigger).toBe(true);
+    expect(started.triggerAt).toBe(3_750);
   });
 
   it("clears an in-flight blink when disabled", () => {

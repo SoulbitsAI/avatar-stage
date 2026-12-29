@@ -103,6 +103,19 @@ export interface VrmNodeLike {
   parent?: VrmNodeLike | null;
   isSkinnedMesh?: boolean;
   isMesh?: boolean;
+  /**
+   * Raw morph-target surface of a mesh (0.11.0, 7-4a): the model's shape
+   * names and their influence array. The face channel writes these directly
+   * after the VRM's expression manager has updated a frame.
+   */
+  morphTargetDictionary?: Record<string, number>;
+  morphTargetInfluences?: number[];
+  /**
+   * Material or materials of a mesh (0.12.1, D309): the VRM adapter reads
+   * `isMToonMaterial` (set by three-vrm for `VRMC_materials_mtoon`) to decide
+   * the model's built-in style.
+   */
+  material?: VrmMaterialLike | VrmMaterialLike[] | null;
   skeleton?: VrmSkeletonLike | null;
   bindMatrix?: unknown;
   bind?(skeleton: VrmSkeletonLike, bindMatrix?: unknown): void;
@@ -110,6 +123,12 @@ export interface VrmNodeLike {
   remove?(child: VrmNodeLike): void;
   traverse?(callback: (node: VrmNodeLike) => void): void;
   updateMatrixWorld?(force?: boolean): void;
+}
+
+/** Minimal material surface: three-vrm's MToonMaterial carries `isMToonMaterial`. */
+export interface VrmMaterialLike {
+  isMToonMaterial?: boolean;
+  [key: string]: unknown;
 }
 
 /** Minimal bone surface (three's `Bone`). */
@@ -152,6 +171,49 @@ export interface VrmLike {
   expressionManager?: VrmExpressionManagerLike | null;
   update?(deltaSeconds: number): void;
   dispose?(): void;
+}
+
+/**
+ * Does this loaded model carry at least one toon material (`VRMC_materials_mtoon`,
+ * loaded by three-vrm as `MToonMaterial` with `isMToonMaterial === true`)?
+ * Walks every node's material(s); the rule is at least one (0.12.1, D309).
+ */
+export function modelHasToonMaterials(root: VrmNodeLike | null | undefined): boolean {
+  if (!root) return false;
+  const seen = new Set<VrmNodeLike>();
+  let found = false;
+  const hasToon = (node: VrmNodeLike): boolean => {
+    const raw = node.material;
+    if (!raw) return false;
+    const materials = Array.isArray(raw) ? raw : [raw];
+    return materials.some((material) => material?.isMToonMaterial === true);
+  };
+  const visit = (node: VrmNodeLike): void => {
+    if (found || seen.has(node)) return;
+    seen.add(node);
+    if (hasToon(node)) {
+      found = true;
+      return;
+    }
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) {
+        if (child) visit(child);
+        if (found) return;
+      }
+      return;
+    }
+    if (typeof node.traverse === "function") {
+      try {
+        node.traverse((child) => {
+          if (child && child !== node) visit(child);
+        });
+      } catch {
+        // a partial node stub: nothing more to inspect
+      }
+    }
+  };
+  visit(root);
+  return found;
 }
 
 /** Model formats the loader understands. */

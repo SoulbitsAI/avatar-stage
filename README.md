@@ -44,7 +44,12 @@ State:
 ```ts
 interface AvatarStageState {
   entityId: string | null;
-  expression: { key: string; set: string | null; source: string | null; entityId; messageId };
+  expression: {
+    key: string; set: string | null; source: string | null;
+    intensity: number;          // 0.11.0: dominant_intensity / 10, clamped 0..1, 1 when absent
+    dominantEmotion: string | null; // 0.11.0: dominant_emotion
+    entityId; messageId;
+  };
   stance: string | null;
   appearance: { bindingId; libraryItemId; label; visibility; expressionKeys; stanceKeys; preview; reason } | null;
   speaking: { active: boolean; amplitude: number; viseme: Viseme | null; startedAt; until };
@@ -61,6 +66,8 @@ interface AvatarStageState {
     source: "default" | "auto" | "gesture" | "host";
     override: boolean;          // user/explicit gesture view holds against auto-zoom
   };
+  // 0.12.1 — the adapter's effective built-in render style (avatar's own default):
+  builtInStyle: "pbr" | "toon" | "anime" | null; // null when the adapter reports none
 }
 ```
 
@@ -73,6 +80,12 @@ Rules worth knowing:
   with `unknown_stance_key`.
 - **The face holds its last key between events.** An `AI_EXPRESSION_UPDATE`
   without `expression_key` (legacy payload) does not reset the expression.
+- **Intensity is on 0..1 (0.11.0, D303).** The engine's `dominant_intensity`
+  (0..10) is kept as `expression.intensity = clamp(dominant_intensity / 10,
+  0, 1)`, and `1` when absent; `dominant_emotion` is kept as
+  `expression.dominantEmotion` (`null` when absent). Both are carried by the
+  snapshot and the state handed to adapters; Rive and sheet ignore them, the
+  VRM face channel scales composed morph weights by them.
 - **Foreign-entity events are ignored** with one `foreign_entity` warning: the
   engine broadcasts expression updates to every session of the entity owner.
 - **Replay converges.** Re-applying the same event stream, or re-applying the
@@ -461,6 +474,335 @@ be required. Before the first publish the operator has to create/hold the
 wiring is pending.
 
 ## Version history
+
+- **0.12.2** — The blink yields to closed eyes (phase 7-4a, D310).
+
+  **Rule.** While the expression has the eyes closed — a `closesEyes` grade is
+  showing its closed face, from the moment its blend weight starts rising
+  (positive weight while the closing-eyes rule allows it) — a running blink is
+  released at once and no blink starts. When the eyes open again (intensity
+  leaves the closing grade, the speaking window closes, or the closed-eyes
+  budget is spent), the shared blink scheduler resumes as after a start: a
+  fresh first delay of 1.5 to 4 s (bounded by the manifest interval when one is
+  declared), so the eyes do not shut again right after opening. Open eyes keep
+  the blink additive (D305). A model blinked through the `blink` preset
+  follows the same rule. `blink: "none"` is unchanged (it still resumes with a
+  regular interval).
+
+  **Implementation.** `VrmFaceChannel.hasClosedEyes()`
+  (`src/adapters/vrm/face.ts`) reports whether a `closesEyes` grade has
+  positive blend weight at the current intensity and is allowed to show its
+  closed eyes (speaking condition and budget). The VRM motion rig
+  (`src/adapters/vrm/motion.ts`) syncs blink suppression from it in
+  `setExpression`, `setSpeakingActive`, `setSpeaking` and each `update` (also
+  after `face.update()` spends the budget). While closed it disables the
+  scheduler and clears `blinkWeight` at once; on the open transition it calls
+  `BlinkScheduler.setEnabled(true, { freshFirstDelay: true })`.
+  `BlinkScheduler.setEnabled` gained optional `BlinkEnableOptions`
+  (`freshFirstDelay`, default `false`, keeping the existing regular-interval
+  reschedule for other callers and `blink: "none"`); `BlinkEnableOptions` is
+  exported from the package root.
+
+  **Tests.** With fakes: `hasClosedEyes()` reports from the first positive
+  closing-grade weight and follows speaking, the budget and resets; a blink
+  scheduled inside a closed grade never shows; an in-flight blink is released
+  when the grade closes (tested from the first rising weight); the scheduler
+  resumes with a fresh first delay (1500 ms vs regular 2500 ms) when the eyes
+  open; a non-closing graded expression keeps additive blinks; the `blink`
+  preset follows the same yield; `blink: "none"` still resumes with a regular
+  interval; scheduler re-enable with `freshFirstDelay` is tested directly.
+  **795 tests in 45 files passing** (the 787 existing tests stay green plus 8
+  new).
+
+  **Proof (2026-12-29, head-only per D306).** Under
+  `avatar-assets/.current_work/render-20261228/blink-yields/`:
+  `blink-yields-proof.html`, `capture-blink-yields.mjs`,
+  `analyze-and-compose.py`, `face-block.json` (her body look's face block from
+  the dev descriptor, verbatim), `crop-boxes.json`, `before-strip.png` and
+  `after-strip.png` (2892×1919; 300 frames each at 40 ms over 12 s; head-only
+  camera `visibleHeight` 0.3, `centerY` 1.515, fov 30°; full-frame crop
+  `0,0,600,800`). Every frame was checked: hair top y 152, chin line y 776,
+  frame bottom y 800, all 300 per run OK. Her manifest `joy` at intensity 1
+  with the speaking window open and the scheduler running with her manifest
+  `blink.morphs` (`Eye Closed`) at the default intervals; the run is
+  repeatable through a seeded LCG random source (seed 20261229) for the
+  scheduler. Before the change (stage 0.12.1): 16 blank frames in 2 runs of 8 frames
+  (320 ms) each, 2840–3120 ms and 3240–3520 ms (a double blink inside the 5 s
+  closed window); after: 0 blank frames (blinks still appear after the budget
+  opens the eyes at 5 s, at 6600–6880 ms and 11680–11960 ms). Diagnostics
+  reported ready with zero warnings and zero issues; model SHA-256
+  `5FF5F325…D77589B3`.
+
+  **Verification.** `npm.cmd run typecheck` clean; `npm.cmd test -- --run`
+  **795 tests in 45 files passing**; `npm.cmd run build` clean;
+  package/package-lock at `0.12.2`; work uncommitted.
+
+- **0.12.1** — The built-in style follows the model (phase 7-4a, D309).
+
+  **Rule.** When the render document does not author `style` — neither through
+  the set's `render` (`authoredRender`) nor through the user's overrides
+  (`mergeRender` / `setRender`) — the VRM adapter's built-in style follows the
+  loaded model: `anime` when the model carries at least one toon material
+  (`VRMC_materials_mtoon`, loaded by three-vrm as an `MToonMaterial` with
+  `isMToonMaterial === true`), else `pbr` (Soft). An authored `style` always
+  wins. Soft's and Toon's looks are unchanged, and Anime's built-in defaults
+  are the D300 ones already in `src/render.ts`.
+
+  **Implementation.** `resolveRenderSettings(settings, builtInStyle?)` in
+  `src/render.ts` gains an optional second argument used only when the
+  settings do not author `style` (default stays `"pbr"`, so direct callers
+  keep the 0.10.0 behaviour). `modelHasToonMaterials(root)` in
+  `src/adapters/vrm/runtime.ts` walks the loaded model's nodes and their
+  `material` surface(s) (`VrmNodeLike.material`, `VrmMaterialLike`). The VRM
+  adapter evaluates the built-in style at load over the appearance's loaded
+  models (the look/body in forms R/S, the body plus its garments in form B),
+  re-evaluates it when a look changes (including a form S state reuse), and
+  re-resolves the last render input so a `style` absent from `document.render`
+  or from `setRender` (including `null` / `{}`) follows the model while an
+  authored `style` stays. Clearing a session returns the built-in style to
+  `"pbr"`.
+
+  **Contract field (0.12.1).** The effective built-in style is readable by the
+  host as:
+  - `Stage.snapshot().builtInStyle` (also `getState().builtInStyle`, type
+    `"pbr" | "toon" | "anime" | null`, `null` before a load or for adapters
+    that render no styles);
+  - `VrmAdapterDiagnostics.builtInStyle` (`"pbr" | "anime"`, from
+    `getDiagnostics()`, via the optional `StageAdapter.getBuiltInStyle?()`);
+  - `WireStageState.built_in_style` in the bridge's `stage/state` projection
+    (`null` when unreported).
+
+  The app's sheet treats it as the avatar's own default, so the highlighted
+  style is the one the stage draws (D287's tiers: the user's change, then the
+  avatar's own default, then this one).
+
+  **Tests.** With fakes: a model with toon materials starts in Anime (D300
+  defaults), one without in Soft (`DEFAULT_RENDER_SETTINGS`); an authored
+  style wins from the set tier (`document.render`) and from the user tier
+  (`setRender`), and an absent style falls back to the model's built-in style;
+  a look change re-evaluates; a form B outfit considers its garments; the
+  model scan handles single/array materials; the snapshot/diagnostics/wire
+  fields report the style; `resolveRenderSettings`'s second argument is tested
+  directly (the 777 existing tests stay green with the new field added to the
+  wire-key expectation).
+
+  **Proof (2026-12-29, head-only per D306).** Under
+  `avatar-assets/.current_work/render-20261228/built-in-style/`:
+  `built-in-style-proof.html`, `capture-built-in-style.mjs`,
+  `built-in-style.png` (1264×1004, side by side), `built-in.png` and
+  `soft.png` (600×800 head-only cells, full-frame crop `0,0,600,800`, top of
+  the hair y 152/155 to just below the chin, no shoulders), and
+  `crop-boxes.json` (camera `visibleHeight` 0.3, `centerY` 1.515, fov 30°;
+  stage `face` view unchanged). Her calm face is a composed `neutral` with
+  `Eye Impatient` and `Mouth Excited (Broad), Closed` at 1. Left: no render
+  settings at all — diagnostics reported `builtInStyle: "anime"` and
+  `render.style: "anime"`, ready with zero warnings/issues. Right: the same
+  face and camera with `{ style: "pbr" }` chosen explicitly.
+
+  **Verification.** `npm.cmd run typecheck` clean; `npm.cmd test -- --run`
+  **787 tests in 45 files passing**; `npm.cmd run build` clean;
+  package/package-lock at `0.12.1`; work uncommitted.
+
+- **0.12.0** — Graded faces and the rule for closing eyes (phase 7-4a, D305):
+  an extension of the 0.11.0 face channel.
+
+  **Manifest grammar (`adapters/vrm/manifest.ts`; `VrmGradeSpec`).**
+  An expression has either the 0.11.0 single form (`preset` / `morphs` /
+  `mouth`) or `grades`, never both; declaring both is a warning-level
+  `malformed_expressions` issue at the expression path and the grades form is
+  used. A graded expression's `grades` is one to four entries, ascending by
+  `at`, the first at `0` and the last below `1`; invalid entries are skipped,
+  bad counts/order/endpoints produce `malformed_expressions` warnings, and
+  non-ascending entries are sorted ascending after the issue. Each grade has
+  required `at` (number 0..1), optional `preset` (default null), `morphs` and
+  `mouth` (empty maps), `closesEyes` (boolean, default false), `eyesOpen`
+  (morph-weight map or null), `closedEyesMaxSeconds` (non-negative finite
+  number, default 5), and `closedEyesWhile` (`"speaking"` default, or
+  `"always"`). Unknown fields are warning-level `unknown_field` issues; wrong
+  types are warning-level `malformed_expressions` issues with defaults kept.
+  `blink`, `head` and `gaze` stay at expression level; `scaleWithIntensity`
+  defaults to **false** for a graded expression (true for the single form).
+
+  ```jsonc
+  "joy": {
+    "grades": [
+      { "at": 0,    "morphs": { "Eye Smiling": 1 },       "mouth": { "Mouth Happy (Slight)": 1 } },
+      { "at": 0.45, "morphs": { "Eye Happy": 1 },         "mouth": { "Mouth Happy (Moderate)": 1 } },
+      { "at": 0.75, "morphs": { "Eye Happy, Closed": 1 }, "mouth": { "Mouth Happy (Broad)": 1 },
+        "closesEyes": true, "eyesOpen": { "Eye Happy": 1 },
+        "closedEyesMaxSeconds": 5, "closedEyesWhile": "speaking" }
+    ],
+    "blink": "additive", "head": { "pitch": -4 }, "gaze": "user"
+  }
+  ```
+
+  **Blend (`adapters/vrm/face.ts`; exported `blendGradeWeights`).**
+  The engine intensity (0..1) selects the grade row: below the first grade's
+  `at` and above the last the nearest grade holds at full weight; between two
+  neighbouring grades the two weights are linear in intensity
+  (`t = (I - atLower) / (atUpper - atLower)`, weights `1 - t` and `t`, summing
+  to 1) and each grade's eye/brow/mouth maps are blended by those weights.
+  Graded blends do not scale by intensity by default because the grades carry
+  it; `scaleWithIntensity: true` scales the blended result by intensity as
+  well. Mouth yield (`1 - mouthYield`) and the raw viseme/blink additive layers
+  are unchanged.
+
+  **The rule for closing eyes (`adapters/vrm/face.ts`).** A grade with
+  `closesEyes: true` shows the eyes of its `morphs` only while allowed:
+  `closedEyesWhile: "speaking"` requires the speaking window active
+  (`state.speaking.active` from the adapter; `"always"` skips that condition),
+  and no closing grade may accumulate more than `closedEyesMaxSeconds` (default
+  5) of time while its closed eyes are actually shown, counted per expression
+  activation. The budget counts only while the closed eyes are shown: it pauses
+  while silent (speaking condition false), while the closing grade has no blend
+  weight, and after it is spent; it resets only when the expression key changes
+  (an intensity update for the same key keeps the elapsed budget). Once spent,
+  the open alternative holds until the key changes. When closed eyes are not
+  allowed, the grade's eyes come from `eyesOpen` if declared; otherwise from
+  the nearest lower grade that does not close its eyes; if there is none, the
+  grade writes no eye shapes. Brows and mouth of the grade stay; blink remains
+  additive on top of whichever eyes are shown. Graded expressions mark a pose
+  transition like other expressions; their manager preset base (when a grade
+  declares `preset`) blends with the grade weights and is not halved.
+
+  **Proof (2026-12-29; content is a test fixture using the grammar example's
+  names, not final calm-face content).** Under
+  `avatar-assets/.current_work/render-20261228/face-grades/`:
+  `face-grades-proof.html` and `capture-face-grades.mjs` load the candidate
+  body, face view, blink off, idle motion off. Contact sheet
+  `face-grades.png` (1290×1144) and seven 600×800 cell pictures:
+  `joy_i02.png`, `joy_i045.png`, `joy_i075.png`, `joy_i10.png` (joy along its
+  row at intensities 0.2, 0.45, 0.75 and 1.0, speaking window active, fresh
+  activation per cell) and `intense_silent.png` (open `eyesOpen`),
+  `intense_speaking.png` (closed within the 5 s budget), `intense_spent.png`
+  (open after the budget is spent). Diagnostics reported ready with zero
+  warnings and zero issues; the candidate file stayed at SHA-256
+  `5FF5F325…D77589B3` during capture (no reload needed).
+
+  **Verification.** `npm.cmd run typecheck` clean; `npm.cmd test -- --run`
+  **777 tests in 45 files passing** (the 0.11.0 tests green plus grade
+  parsing/issue/exclusivity tests, blend at/between `at` tests, closing-eyes
+  rule branch/budget/speaking/open-alternative/fallback/reset tests with fake
+  clocks and speaking windows, and rig/blink-additive tests);
+  `npm.cmd run build` clean; package/package-lock at 0.12.0; work uncommitted.
+
+- **0.11.0** — Face channel from raw morphs, and intensity in the core (phase
+  7-4a):
+
+  **Core (`events.ts`, `reducer.ts`, `stage.ts`).**
+  `StageExpressionState` gains `intensity` (0..1, the engine's
+  `dominant_intensity` divided by 10 and clamped, `1` when absent) and
+  `dominantEmotion` (`dominant_emotion`, `null` when absent). Initial state is
+  `intensity: 1`, `dominantEmotion: null`; `AI_EXPRESSION_UPDATE` and the
+  `stage/snapshot` anchor carry both; `Stage.snapshot()` is the state including
+  both; the stage marks a changed intensity as a pose change and hands the
+  state (key, intensity, dominantEmotion) to `adapter.transition`/`update`.
+  Rive and sheet ignore the new fields. `dominant_intensity` of 0 / 5 / 10
+  yields 0 / 0.5 / 1; out-of-range values clamp.
+
+  **Manifest grammar (`adapters/vrm/manifest.ts`; `VrmManifest` gains
+  `expressions`, `visemes`, `blink`).**
+  A VRM look, body or garment may carry the 7-4a grammar:
+
+  ```jsonc
+  {
+    "expressions": {
+      "joy": {
+        "preset": "happy",                                  // optional preset base
+        "morphs": { "Eye Happy": 1, "Eyebrow Smug": 0.3 },  // eyes and brows
+        "mouth": { "Mouth Happy (Broad)": 0.8 },            // mouth group; yields to visemes
+        "blink": "additive",                                // "additive" (default) or "none"
+        "head": { "pitch": -4, "yaw": 0, "roll": 6 },       // parsed for the head slice
+        "gaze": "user",                                     // parsed for the gaze slice
+        "scaleWithIntensity": true                          // default true
+      }
+    },
+    "visemes": { "aa": { "morphs": { "Mouth Big A": 1 } }, "I": { "preset": "ih" } },
+    "blink": { "morphs": { "Eye Closed": 1 }, "interval": [2, 6], "duration": 220 }
+  }
+  ```
+
+  Parsed types are exported as `VrmExpressionSpec`, `VrmVisemeSpec`,
+  `VrmBlinkSpec`, `VrmHeadSpec`; every part is optional. `expressions` entries
+  default to `preset: null`, empty `morphs`/`mouth`, `blink: "additive"`,
+  `head: null`, `gaze: null`, `scaleWithIntensity: true`, and
+  `composed = morphs or mouth non-empty`. Unknown fields in the new blocks get a
+  warning-level `unknown_field` issue; wrong types get warning-level
+  `malformed_expressions` / `malformed_visemes` / `malformed_blink` issues
+  (valid parts kept); non-object blocks are ignored with the same warning
+  codes. A manifest without `expressions`, `visemes` and `blink` yields empty
+  maps + `blink: null` and behaves exactly like 0.10.0 (the existing 0.4.0
+  motion tests stay green).
+
+  **Face channel (`adapters/vrm/face.ts`, exported from the VRM entry).**
+  `VrmFaceChannel` reads the structural mesh surface added to `VrmNodeLike`
+  (`morphTargetDictionary`, `morphTargetInfluences`) across every mesh carrying
+  it. It writes three groups — `eyes`, `brows`, `mouth` (`morphs` names are
+  classified `Eyebrow`/`Brow` → brows, `Mouth` → mouth, otherwise eyes; the
+  explicit `mouth` map is always mouth). Per-target weights cross-fade from
+  their current values to the new expression within the stage transition
+  budget (`crossfadeMs`, `<= 0` snaps) via `envelopeStep`; the mouth group is
+  multiplied by `1 − mouthYield` (the viseme weight) so a viseme yields only
+  the mouth while eyes and brows stay. `scaleWithIntensity: false` leaves a
+  composed expression's weights unscaled; default true multiplies all groups by
+  intensity. Raw viseme morphs and blink morphs add as separate layers (sum
+  clamped to 0..1). A morph name the model lacks is never written; the rig
+  collects the referenced names once and the adapter adds one structured
+  `missing_morph` warning issue per missing name at load (also logged).
+
+  The adapter calls `VrmMotionRig.applyFace()` after `vrm.update()` every frame
+  so the raw weights survive three-vrm's expression-manager clear/reapply of
+  its bound morph targets.
+
+  **Motion rig (`adapters/vrm/motion.ts`).**
+  `setExpression(key, crossfadeMs, intensity = 1)` resolves the key in order:
+  manifest `expressions[key]`, legacy `expression_map`, `VRM_EMOTION_ALIASES`,
+  then a VRM preset name (else none). A composed entry writes its raw morph
+  groups through `VrmFaceChannel` and scales by intensity; a preset-only entry
+  (or any expression resolved to a file preset through map/alias/preset) keeps
+  the 0.4.0 manager preset path and its `1 − 0.5 × mouthWeight` halving.
+  `neutral` may be composed and is applied at rig construction. A composed
+  expression's manager base preset (when `preset` is also given) is applied as
+  a base and is not halved. `expressions[key].blink: "none"` suspends the
+  shared blink scheduler while that expression is active and restores it
+  afterward, keeping the host's `setBlink` switch.
+
+  Viseme resolution is `visemes[viseme]` (raw morphs and/or a preset), else
+  legacy `viseme_map`, else the core VRM preset table / vowel fallback; `sil`
+  is closed unless a `visemes` or `viseme_map` entry maps it. Raw viseme
+  weights use the same ~40 ms attack / ~120 ms release smoothing and write
+  through the face channel.
+
+  `blink.morphs`, when present, replace the `blink` preset (raw morphs at the
+  blink weight; the manager `blink` preset is not written) and let a model
+  blink without a standard `blink` expression. `BlinkSchedulerOptions` gains
+  optional `intervalMs: [min, max]` (used for the first delay and regular
+  intervals) and `durationMs` (whole blink curve; phases keep the 80:70:170
+  proportions); manifest `blink.interval` seconds × 1000 and `blink.duration`
+  ms feed them, so both are applied.
+
+  **Proof (2026-12-28, content is a test fixture — the calm-face study is in
+  progress and her content is not final).** Scratch page
+  `avatar-assets/.current_work/render-20261228/face-channel/face-channel-proof.html`
+  and script `capture-face-channel.mjs` load the candidate body with a test
+  manifest composing `neutral`, `joy` and `anger` plus `visemes.aa` and
+  `blink.morphs`, face view, blink off, idle motion off. Contact sheet
+  `avatar-assets/.current_work/render-20261228/face-channel/face-channel.png`
+  (976×1646; 3 rows × 3 columns: intensity 0.3, intensity 1.0, intensity 1.0
+  with viseme `aa`) and the nine cell pictures
+  `neutral_i03.png`, `neutral_i10.png`, `neutral_i10aa.png`, `joy_i03.png`,
+  `joy_i10.png`, `joy_i10aa.png`, `anger_i03.png`, `anger_i10.png`,
+  `anger_i10aa.png` (600×800 each) show the face changing with intensity and
+  only the mouth yielding to the viseme; diagnostics reported ready with zero
+  warnings and zero issues.
+
+  **Verification.** `npm.cmd run typecheck` clean; `npm.cmd test -- --run`
+  **768 tests in 45 files passing** (741 baseline + intensity/snapshot tests,
+  grammar/issues tests, face-channel group/cross-fade/yield/intensity/missing
+  tests, composed expression/fallback/viseme-raw/blink-morph/blink-none tests,
+  custom blink scheduler timing tests, stage/adapter hand-off and missing-morph
+  issue tests); `npm.cmd run build` clean; package/package-lock at 0.11.0; work
+  uncommitted.
 
 - **0.10.0** — Anime tuning round D297: cast shadows from the key light (step
   1), measured shadow looks (step 2), the proposal picture (step 3) and the

@@ -17,9 +17,17 @@ import {
   FakeBoneNode,
   FakeExpressionManager,
   FakeHumanoid,
+  FakeMorphMesh,
+  FakeNode,
   VRM1_STANDARD_EXPRESSIONS,
   fakeMotionVrm,
 } from "./fakes.js";
+import type {
+  VrmBlinkSpec,
+  VrmExpressionSpec,
+  VrmGradeSpec,
+  VrmVisemeSpec,
+} from "../../../src/adapters/vrm/manifest.js";
 
 const REST_BONES = [...new Set(VRM_REST_POSE.map((entry) => entry.bone))];
 const IDLE_BONES = [
@@ -75,6 +83,10 @@ function motionRig(options: {
   random?: () => number;
   expressionMap?: Record<string, string>;
   visemeMap?: Record<string, string>;
+  grammar?: Map<string, VrmExpressionSpec>;
+  visemeGrammar?: Map<string, VrmVisemeSpec>;
+  blink?: VrmBlinkSpec | null;
+  root?: FakeNode | null;
 } = {}) {
   const humanoid = new FakeHumanoid(options.bones ?? []);
   const manager = new FakeExpressionManager(options.expressions ?? []);
@@ -83,8 +95,55 @@ function motionRig(options: {
     random: options.random,
     expressionMap: options.expressionMap,
     visemeMap: options.visemeMap,
+    expressions: options.grammar,
+    visemes: options.visemeGrammar,
+    blink: options.blink,
+    root: options.root,
   });
   return { rig, humanoid, manager };
+}
+
+const FACE_MORPHS = [
+  "Eye Happy",
+  "Eye Angry",
+  "Eye Default",
+  "Eye Closed",
+  "Eyebrow Smug",
+  "Eyebrow Angry",
+  "Mouth Happy (Broad)",
+  "Mouth Angry",
+  "Mouth Big A",
+  "Mouth Default",
+];
+
+function faceRoot(): { root: FakeNode; mesh: FakeMorphMesh } {
+  const root = new FakeNode("FaceRoot");
+  const mesh = new FakeMorphMesh("Body", FACE_MORPHS);
+  root.add(mesh);
+  return { root, mesh };
+}
+
+function sequence(values: number[], fallback = 0.5): () => number {
+  let index = 0;
+  return () => (index < values.length ? values[index++]! : fallback);
+}
+
+function expressionSpec(
+  partial: Partial<VrmExpressionSpec> = {},
+): VrmExpressionSpec {
+  const morphs = partial.morphs ?? {};
+  const mouth = partial.mouth ?? {};
+  return {
+    preset: null,
+    morphs,
+    mouth,
+    blink: "additive",
+    head: null,
+    gaze: null,
+    scaleWithIntensity: true,
+    composed: Object.keys(morphs).length > 0 || Object.keys(mouth).length > 0,
+    ...partial,
+  };
 }
 
 describe("VRM rest pose", () => {
@@ -596,5 +655,659 @@ describe("VRM mouth wins and channel order", () => {
     });
     expect(rig.getMouthWeight()).toBe(0);
     expect(rig.getBlinkWeight()).toBe(0);
+  });
+});
+
+describe("VRM composed expressions and face channel (0.11.0, 7-4a)", () => {
+  const emotionNames = ["happy", "angry", "sad", "relaxed", "surprised"];
+
+  it("applies a composed neutral at construction and writes raw morphs scaled by intensity", () => {
+    const { root, mesh } = faceRoot();
+    const grammar = new Map<string, VrmExpressionSpec>([
+      [
+        "neutral",
+        expressionSpec({
+          morphs: { "Eye Default": 1, "Eyebrow Smug": 0.2 },
+          mouth: { "Mouth Default": 1 },
+        }),
+      ],
+      [
+        "joy",
+        expressionSpec({
+          morphs: { "Eye Happy": 1, "Eyebrow Smug": 0.4 },
+          mouth: { "Mouth Happy (Broad)": 0.8 },
+        }),
+      ],
+    ]);
+    const { rig, manager } = motionRig({
+      expressions: emotionNames,
+      grammar,
+      root,
+    });
+    rig.update(0);
+    expect(mesh.value("Eye Default")).toBe(1);
+    expect(mesh.value("Eyebrow Smug")).toBeCloseTo(0.2, 6);
+    expect(mesh.value("Mouth Default")).toBe(1);
+
+    rig.setExpression("joy", 0, 0.5);
+    rig.update(0);
+    expect(mesh.value("Eye Default")).toBe(0);
+    expect(mesh.value("Mouth Default")).toBe(0);
+    expect(mesh.value("Eye Happy")).toBeCloseTo(0.5, 6);
+    expect(mesh.value("Eyebrow Smug")).toBeCloseTo(0.2, 6);
+    expect(mesh.value("Mouth Happy (Broad)")).toBeCloseTo(0.4, 6);
+    expect(rig.getExpressionIntensity()).toBe(0.5);
+    expect(manager.value("happy")).toBe(0);
+    expect(manager.value("angry")).toBe(0);
+  });
+
+  it("honours scaleWithIntensity: false", () => {
+    const { root, mesh } = faceRoot();
+    const grammar = new Map<string, VrmExpressionSpec>([
+      [
+        "anger",
+        expressionSpec({
+          morphs: { "Eye Angry": 1, "Eyebrow Angry": 1 },
+          mouth: { "Mouth Angry": 0.5 },
+          scaleWithIntensity: false,
+        }),
+      ],
+    ]);
+    const { rig } = motionRig({ expressions: emotionNames, grammar, root });
+    rig.setExpression("anger", 0, 0.3);
+    rig.update(0);
+    expect(mesh.value("Eye Angry")).toBe(1);
+    expect(mesh.value("Eyebrow Angry")).toBe(1);
+    expect(mesh.value("Mouth Angry")).toBeCloseTo(0.5, 6);
+  });
+
+  it("cross-fades composed weights within the transition budget", () => {
+    const { root, mesh } = faceRoot();
+    const grammar = new Map<string, VrmExpressionSpec>([
+      ["joy", expressionSpec({ morphs: { "Eye Happy": 1 }, mouth: { "Mouth Happy (Broad)": 0.8 } })],
+    ]);
+    const { rig } = motionRig({ expressions: emotionNames, grammar, root });
+    rig.setExpression("joy", 300, 1);
+    rig.update(150);
+    expect(mesh.value("Eye Happy")).toBeGreaterThan(0);
+    expect(mesh.value("Eye Happy")).toBeLessThan(1);
+    expect(mesh.value("Mouth Happy (Broad)")).toBeLessThan(0.8);
+    rig.update(1000);
+    expect(mesh.value("Eye Happy")).toBe(1);
+    expect(mesh.value("Mouth Happy (Broad)")).toBeCloseTo(0.8, 6);
+  });
+
+  it("lets only the mouth group yield while raw viseme morphs drive the mouth", () => {
+    const { root, mesh } = faceRoot();
+    const grammar = new Map<string, VrmExpressionSpec>([
+      [
+        "joy",
+        expressionSpec({
+          morphs: { "Eye Happy": 1, "Eyebrow Smug": 0.4 },
+          mouth: { "Mouth Happy (Broad)": 0.8 },
+        }),
+      ],
+    ]);
+    const visemes = new Map<string, VrmVisemeSpec>([
+      ["aa", { preset: null, morphs: { "Mouth Big A": 1 } }],
+      ["sil", { preset: null, morphs: { "Mouth Default": 1 } }],
+    ]);
+    const { rig, manager } = motionRig({
+      expressions: [...emotionNames, "aa"],
+      grammar,
+      visemeGrammar: visemes,
+      root,
+    });
+    rig.setExpression("joy", 0, 1);
+    rig.update(0);
+    expect(mesh.value("Mouth Happy (Broad)")).toBeCloseTo(0.8, 6);
+
+    rig.update(400);
+    rig.setSpeaking("aa", 1);
+    expect(rig.getMouthWeight()).toBe(1);
+    expect(mesh.value("Eye Happy")).toBe(1);
+    expect(mesh.value("Eyebrow Smug")).toBeCloseTo(0.4, 6);
+    expect(mesh.value("Mouth Happy (Broad)")).toBe(0);
+    expect(mesh.value("Mouth Big A")).toBeCloseTo(1, 6);
+    expect(manager.value("aa")).toBe(0);
+
+    // Closing the mouth restores the expression's mouth.
+    rig.update(400);
+    rig.setSpeaking(null, 0);
+    expect(rig.getMouthWeight()).toBe(0);
+    expect(mesh.value("Mouth Happy (Broad)")).toBeCloseTo(0.8, 6);
+    expect(mesh.value("Mouth Big A")).toBe(0);
+
+    // `sil` is closed unless the manifest maps it; mapped raw it drives the mouth.
+    rig.update(400);
+    rig.setSpeaking("sil", 1);
+    expect(mesh.value("Mouth Default")).toBeCloseTo(1, 6);
+    expect(mesh.value("Mouth Happy (Broad)")).toBe(0);
+  });
+
+  it("lets a manifest viseme preset win and keeps the vowel fallback for unmapped visemes", () => {
+    const { root } = faceRoot();
+    const visemes = new Map<string, VrmVisemeSpec>([
+      ["I", { preset: "ih", morphs: {} }],
+    ]);
+    const { rig, manager } = motionRig({
+      expressions: [...emotionNames, "aa", "ih", "ee"],
+      visemeGrammar: visemes,
+      root,
+    });
+    rig.update(400);
+    rig.setSpeaking("I", 0.5);
+    expect(manager.value("ih")).toBeGreaterThan(0.4);
+    expect(manager.value("ih")).toBeLessThanOrEqual(0.5);
+
+    rig.update(400);
+    rig.setSpeaking("E", 1);
+    expect(manager.value("ee")).toBeGreaterThan(0.9);
+  });
+
+  it("keeps the 0.4.0 preset path and its halving for a preset-only expression", () => {
+    const { root, mesh } = faceRoot();
+    const grammar = new Map<string, VrmExpressionSpec>([
+      ["joy", expressionSpec({ preset: "happy" })],
+    ]);
+    const { rig, manager } = motionRig({
+      expressions: [...emotionNames, "aa"],
+      grammar,
+      root,
+    });
+    rig.setExpression("joy", 0, 0.4);
+    rig.update(16);
+    expect(manager.value("happy")).toBe(1);
+    expect(mesh.morphTargetInfluences.every((value) => value === 0)).toBe(true);
+    rig.update(400);
+    rig.setSpeaking("aa", 1);
+    expect(manager.value("aa")).toBe(1);
+    manager.clearWrites();
+    rig.update(16);
+    expect(manager.value("happy")).toBeCloseTo(0.5, 5);
+  });
+
+  it("composed expressions win over expression_map, which still wins over aliases", () => {
+    const { root, mesh } = faceRoot();
+    const grammar = new Map<string, VrmExpressionSpec>([
+      ["joy", expressionSpec({ morphs: { "Eye Happy": 1 } })],
+    ]);
+    const { rig, manager } = motionRig({
+      expressions: [...emotionNames, "sad"],
+      grammar,
+      expressionMap: { joy: "sad" },
+      root,
+    });
+    rig.setExpression("joy", 0, 1);
+    rig.update(0);
+    expect(mesh.value("Eye Happy")).toBe(1);
+    expect(manager.value("sad")).toBe(0);
+
+    const legacy = motionRig({
+      expressions: [...emotionNames, "sad"],
+      expressionMap: { joy: "sad" },
+    });
+    legacy.rig.setExpression("joy", 0, 1);
+    legacy.rig.update(0);
+    expect(legacy.manager.value("sad")).toBe(1);
+  });
+
+  it("uses blink.morphs instead of the blink preset and applies interval and duration", () => {
+    const { root, mesh } = faceRoot();
+    const { rig, manager } = motionRig({
+      expressions: VRM1_STANDARD_EXPRESSIONS,
+      blink: { morphs: { "Eye Closed": 1 }, interval: [1, 1], duration: 100 },
+      random: () => 1,
+      root,
+    });
+    expect(rig.getDiagnostics().blink).toBe(true);
+    rig.update(999);
+    expect(mesh.value("Eye Closed")).toBe(0);
+    rig.update(1); // first blink starts at 1000 ms
+    rig.update(12.5); // half of the scaled 25 ms close
+    expect(rig.getBlinkWeight()).toBeCloseTo(0.5, 9);
+    expect(mesh.value("Eye Closed")).toBeCloseTo(0.5, 9);
+    rig.update(12.5);
+    expect(rig.getBlinkWeight()).toBe(1);
+    expect(mesh.value("Eye Closed")).toBe(1);
+    rig.update(75);
+    expect(rig.getBlinkWeight()).toBe(0);
+    expect(mesh.value("Eye Closed")).toBe(0);
+    expect(manager.writesFor("blink")).toEqual([]);
+  });
+
+  it("suspends blinking while an expression with blink: none is active", () => {
+    const { root, mesh } = faceRoot();
+    const grammar = new Map<string, VrmExpressionSpec>([
+      ["calm", expressionSpec({ morphs: { "Eye Default": 1 }, blink: "none" })],
+      ["joy", expressionSpec({ morphs: { "Eye Happy": 1 } })],
+    ]);
+    const { rig } = motionRig({
+      expressions: [...emotionNames, "blink"],
+      grammar,
+      blink: { morphs: { "Eye Closed": 1 }, interval: [1, 1], duration: 100 },
+      random: () => 1,
+      root,
+    });
+    rig.setExpression("calm", 0, 1);
+    for (let step = 0; step < 40; step += 1) rig.update(100);
+    expect(rig.getBlinkWeight()).toBe(0);
+    expect(mesh.value("Eye Closed")).toBe(0);
+
+    rig.setExpression("joy", 0, 1);
+    rig.update(1000);
+    rig.update(12.5);
+    expect(rig.getBlinkWeight()).toBeCloseTo(0.5, 9);
+    expect(mesh.value("Eye Closed")).toBeCloseTo(0.5, 9);
+  });
+
+  it("applies a graded expression's blend and closing-eyes rule through the rig (0.12.0)", () => {
+    const { root, mesh } = faceRoot();
+    const grades: VrmGradeSpec[] = [
+      {
+        at: 0,
+        preset: null,
+        morphs: { "Eye Default": 1 },
+        mouth: { "Mouth Happy (Broad)": 0.5 },
+        closesEyes: false,
+        eyesOpen: null,
+        closedEyesMaxSeconds: 5,
+        closedEyesWhile: "speaking",
+      },
+      {
+        at: 0.45,
+        preset: null,
+        morphs: { "Eye Happy": 1 },
+        mouth: { "Mouth Happy (Broad)": 0.8 },
+        closesEyes: false,
+        eyesOpen: null,
+        closedEyesMaxSeconds: 5,
+        closedEyesWhile: "speaking",
+      },
+      {
+        at: 0.75,
+        preset: null,
+        morphs: { "Eye Closed": 1, "Eyebrow Smug": 0.5 },
+        mouth: { "Mouth Happy (Broad)": 1 },
+        closesEyes: true,
+        eyesOpen: { "Eye Happy": 1 },
+        closedEyesMaxSeconds: 5,
+        closedEyesWhile: "speaking",
+      },
+    ];
+    const grammar = new Map<string, VrmExpressionSpec>([
+      [
+        "joy",
+        expressionSpec({
+          scaleWithIntensity: false,
+          composed: true,
+          grades,
+        }),
+      ],
+    ]);
+    const { rig } = motionRig({
+      expressions: [],
+      grammar,
+      root,
+    });
+    rig.setExpression("joy", 0, 0.75);
+    rig.update(0);
+    expect(mesh.value("Mouth Happy (Broad)")).toBe(1);
+    expect(mesh.value("Eyebrow Smug")).toBeCloseTo(0.5, 6);
+    // Silent: closing grade's eyesOpen replacement.
+    expect(mesh.value("Eye Closed")).toBe(0);
+    expect(mesh.value("Eye Happy")).toBe(1);
+
+    rig.setSpeakingActive(true);
+    rig.update(3_000);
+    expect(mesh.value("Eye Closed")).toBe(1);
+    expect(mesh.value("Eye Happy")).toBe(0);
+
+    // Intensity change on the same expression key does not reset the budget.
+    rig.setExpression("joy", 0, 1);
+    rig.update(2_000);
+    expect(mesh.value("Eye Closed")).toBe(0);
+    expect(mesh.value("Eye Happy")).toBe(1);
+    rig.setExpression("joy", 0, 1);
+    rig.update(1_000);
+    expect(mesh.value("Eye Closed")).toBe(0);
+
+    // Key change resets the budget; returning to joy closes again.
+    rig.setExpression("neutral", 0, 1);
+    rig.update(16);
+    rig.setExpression("joy", 0, 1);
+    rig.update(16);
+    expect(mesh.value("Eye Closed")).toBe(1);
+    expect(mesh.value("Eye Happy")).toBe(0);
+  });
+
+  it("keeps blink additive over a graded closing-eyes face (0.12.0)", () => {
+    const { root, mesh } = faceRoot();
+    const grades: VrmGradeSpec[] = [
+      {
+        at: 0,
+        preset: null,
+        morphs: { "Eye Closed": 1 },
+        mouth: {},
+        closesEyes: true,
+        eyesOpen: { "Eye Happy": 1 },
+        closedEyesMaxSeconds: 5,
+        closedEyesWhile: "speaking",
+      },
+    ];
+    const grammar = new Map<string, VrmExpressionSpec>([
+      [
+        "joy",
+        expressionSpec({
+          scaleWithIntensity: false,
+          composed: true,
+          grades,
+        }),
+      ],
+    ]);
+    const { rig } = motionRig({
+      expressions: [...emotionNames, "blink"],
+      grammar,
+      blink: { morphs: { "Eye Closed": 1 }, interval: [1, 1], duration: 100 },
+      random: () => 1,
+      root,
+    });
+    rig.setExpression("joy", 0, 1);
+    rig.setSpeakingActive(true);
+    rig.update(0);
+    expect(mesh.value("Eye Closed")).toBe(1);
+    // Blink on top of the open alternative after the budget is spent still adds.
+    rig.update(5_000);
+    expect(mesh.value("Eye Closed")).toBe(0);
+    expect(mesh.value("Eye Happy")).toBe(1);
+    expect(rig.getBlinkWeight()).toBe(0);
+    rig.update(1_000);
+    rig.update(12.5);
+    expect(rig.getBlinkWeight()).toBeCloseTo(0.5, 9);
+    // The closing grade's open alternative has no "Eye Closed"; blink adds it.
+    expect(mesh.value("Eye Closed")).toBeCloseTo(0.5, 9);
+  });
+
+  it("never shows a blink scheduled inside a closed grade (0.12.2)", () => {
+    const root = new FakeNode("FaceRoot");
+    const mesh = new FakeMorphMesh("Body", ["Eye Happy, Closed", "Eye Closed", "Eye Happy"]);
+    root.add(mesh);
+    const grades: VrmGradeSpec[] = [
+      {
+        at: 0,
+        preset: null,
+        morphs: { "Eye Happy, Closed": 1 },
+        mouth: {},
+        closesEyes: true,
+        eyesOpen: { "Eye Happy": 1 },
+        closedEyesMaxSeconds: 60,
+        closedEyesWhile: "speaking",
+      },
+    ];
+    const grammar = new Map<string, VrmExpressionSpec>([
+      [
+        "joy",
+        expressionSpec({
+          scaleWithIntensity: false,
+          composed: true,
+          grades,
+        }),
+      ],
+    ]);
+    const { rig } = motionRig({
+      expressions: [],
+      grammar,
+      blink: { morphs: { "Eye Closed": 1 }, interval: [1, 1], duration: 100 },
+      random: () => 1,
+      root,
+    });
+    rig.setExpression("joy", 0, 1);
+    rig.setSpeakingActive(true);
+    rig.update(0);
+    expect(mesh.value("Eye Happy, Closed")).toBe(1);
+    for (let step = 0; step < 100; step += 1) {
+      rig.update(100);
+      expect(rig.getBlinkWeight()).toBe(0);
+      expect(mesh.value("Eye Closed")).toBe(0);
+    }
+  });
+
+  it("releases a blink in flight when the grade closes, from the moment its weight rises (0.12.2)", () => {
+    const root = new FakeNode("FaceRoot");
+    const mesh = new FakeMorphMesh("Body", ["Eye Happy, Closed", "Eye Closed", "Eye Happy"]);
+    root.add(mesh);
+    const grades: VrmGradeSpec[] = [
+      {
+        at: 0.4,
+        preset: null,
+        morphs: { "Eye Happy": 1 },
+        mouth: {},
+        closesEyes: false,
+        eyesOpen: null,
+        closedEyesMaxSeconds: 5,
+        closedEyesWhile: "always",
+      },
+      {
+        at: 0.8,
+        preset: null,
+        morphs: { "Eye Happy, Closed": 1 },
+        mouth: {},
+        closesEyes: true,
+        eyesOpen: { "Eye Happy": 1 },
+        closedEyesMaxSeconds: 5,
+        closedEyesWhile: "always",
+      },
+    ];
+    const grammar = new Map<string, VrmExpressionSpec>([
+      [
+        "joy",
+        expressionSpec({
+          scaleWithIntensity: false,
+          composed: true,
+          grades,
+        }),
+      ],
+    ]);
+    const { rig } = motionRig({
+      expressions: [],
+      grammar,
+      blink: { morphs: { "Eye Closed": 1 }, interval: [1, 1], duration: 320 },
+      random: () => 1,
+      root,
+    });
+    rig.setExpression("joy", 0, 0.4);
+    rig.update(0);
+    expect(mesh.value("Eye Happy")).toBe(1);
+    rig.update(1_000);
+    rig.update(90);
+    expect(rig.getBlinkWeight()).toBe(1);
+    expect(mesh.value("Eye Closed")).toBe(1);
+
+    // Just above the neighbour's `at`, the closing grade's weight has started
+    // rising: the running blink is released at once.
+    rig.setExpression("joy", 0, 0.45);
+    expect(rig.getBlinkWeight()).toBe(0);
+    rig.update(0);
+    expect(mesh.value("Eye Closed")).toBe(0);
+    expect(mesh.value("Eye Happy, Closed")).toBeCloseTo(0.125, 6);
+  });
+
+  it("resumes the blink scheduler with a fresh first delay when the eyes open (0.12.2)", () => {
+    const root = new FakeNode("FaceRoot");
+    const mesh = new FakeMorphMesh("Body", ["Eye Happy, Closed", "Eye Closed", "Eye Happy"]);
+    root.add(mesh);
+    const grades: VrmGradeSpec[] = [
+      {
+        at: 0,
+        preset: null,
+        morphs: { "Eye Happy, Closed": 1 },
+        mouth: {},
+        closesEyes: true,
+        eyesOpen: { "Eye Happy": 1 },
+        closedEyesMaxSeconds: 0.5,
+        closedEyesWhile: "always",
+      },
+    ];
+    const grammar = new Map<string, VrmExpressionSpec>([
+      [
+        "joy",
+        expressionSpec({
+          scaleWithIntensity: false,
+          composed: true,
+          grades,
+        }),
+      ],
+    ]);
+    const { rig } = motionRig({
+      expressions: [],
+      grammar,
+      blink: { morphs: { "Eye Closed": 1 }, interval: null, duration: null },
+      random: sequence([0, 0, 1, 0.5]),
+      root,
+    });
+    // Constructor consumed random 0 -> first delay 1500 ms. Closing at t=0
+    // suspends the scheduler; the 0.5 s budget spends while closed and the
+    // eyes open again, rescheduling with fresh first delay random 0 -> 1500 ms
+    // (a regular interval would be 2500 ms).
+    rig.setExpression("joy", 0, 1);
+    rig.update(500);
+    expect(mesh.value("Eye Happy")).toBe(1);
+    expect(rig.getBlinkWeight()).toBe(0);
+    rig.update(1_499);
+    expect(rig.getBlinkWeight()).toBe(0);
+    rig.update(1);
+    rig.update(80);
+    expect(rig.getBlinkWeight()).toBe(1);
+    expect(mesh.value("Eye Closed")).toBe(1);
+  });
+
+  it("keeps additive blinks on a non-closing graded expression (0.12.2)", () => {
+    const root = new FakeNode("FaceRoot");
+    const mesh = new FakeMorphMesh("Body", ["Eye Happy", "Eye Closed"]);
+    root.add(mesh);
+    const grades: VrmGradeSpec[] = [
+      {
+        at: 0,
+        preset: null,
+        morphs: { "Eye Happy": 1 },
+        mouth: {},
+        closesEyes: false,
+        eyesOpen: null,
+        closedEyesMaxSeconds: 5,
+        closedEyesWhile: "speaking",
+      },
+    ];
+    const grammar = new Map<string, VrmExpressionSpec>([
+      [
+        "joy",
+        expressionSpec({
+          scaleWithIntensity: false,
+          composed: true,
+          grades,
+        }),
+      ],
+    ]);
+    const { rig } = motionRig({
+      expressions: [],
+      grammar,
+      blink: { morphs: { "Eye Closed": 1 }, interval: [1, 1], duration: 100 },
+      random: () => 1,
+      root,
+    });
+    rig.setExpression("joy", 0, 1);
+    rig.update(0);
+    rig.update(1_000);
+    rig.update(12.5);
+    expect(rig.getBlinkWeight()).toBeCloseTo(0.5, 9);
+    expect(mesh.value("Eye Happy")).toBe(1);
+    expect(mesh.value("Eye Closed")).toBeCloseTo(0.5, 9);
+  });
+
+  it("applies the closed-eyes blink yield to the blink preset (0.12.2)", () => {
+    const { root, mesh } = faceRoot();
+    const grades: VrmGradeSpec[] = [
+      {
+        at: 0,
+        preset: null,
+        morphs: { "Eye Happy": 1 },
+        mouth: {},
+        closesEyes: true,
+        eyesOpen: { "Eye Happy": 1 },
+        closedEyesMaxSeconds: 5,
+        closedEyesWhile: "always",
+      },
+    ];
+    const grammar = new Map<string, VrmExpressionSpec>([
+      [
+        "joy",
+        expressionSpec({
+          scaleWithIntensity: false,
+          composed: true,
+          grades,
+        }),
+      ],
+    ]);
+    const { rig, manager } = motionRig({
+      expressions: [...emotionNames, "blink"],
+      grammar,
+      random: () => 1,
+      root,
+    });
+    rig.update(4_000);
+    rig.update(90);
+    expect(rig.getBlinkWeight()).toBe(1);
+    expect(manager.value("blink")).toBe(1);
+    rig.setExpression("joy", 0, 1);
+    expect(rig.getBlinkWeight()).toBe(0);
+    rig.update(0);
+    expect(manager.value("blink")).toBe(0);
+    expect(mesh.value("Eye Happy")).toBe(1);
+  });
+
+  it("keeps blink: none resuming with a regular interval (unchanged, 0.12.2)", () => {
+    const { root } = faceRoot();
+    const grammar = new Map<string, VrmExpressionSpec>([
+      ["calm", expressionSpec({ morphs: { "Eye Default": 1 }, blink: "none" })],
+      ["joy", expressionSpec({ morphs: { "Eye Happy": 1 } })],
+    ]);
+    const { rig } = motionRig({
+      expressions: [...emotionNames, "blink"],
+      grammar,
+      blink: { morphs: { "Eye Closed": 1 }, interval: null, duration: null },
+      random: sequence([0, 0, 1, 0.5]),
+      root,
+    });
+    rig.setExpression("calm", 0, 1);
+    for (let step = 0; step < 50; step += 1) rig.update(100);
+    expect(rig.getBlinkWeight()).toBe(0);
+    rig.setExpression("joy", 0, 1);
+    // blink:none unchanged: resume samples a regular interval (2500 ms here).
+    rig.update(1_500);
+    rig.update(80);
+    expect(rig.getBlinkWeight()).toBe(0);
+    rig.update(919);
+    rig.update(1);
+    rig.update(80);
+    expect(rig.getBlinkWeight()).toBe(1);
+  });
+
+  it("skips missing morph names and reports each once", () => {
+    const { root, mesh } = faceRoot();
+    const grammar = new Map<string, VrmExpressionSpec>([
+      [
+        "joy",
+        expressionSpec({
+          morphs: { "Eye Happy": 1, "Missing Eye": 1 },
+          mouth: { "Mouth Happy (Broad)": 0.8, "Missing Mouth": 1 },
+        }),
+      ],
+    ]);
+    const { rig } = motionRig({ expressions: emotionNames, grammar, root });
+    expect(rig.getMissingMorphNames()).toEqual(["Missing Eye", "Missing Mouth"]);
+    rig.setExpression("joy", 0, 1);
+    rig.update(0);
+    expect(mesh.value("Eye Happy")).toBe(1);
+    expect(mesh.value("Mouth Happy (Broad)")).toBeCloseTo(0.8, 6);
+    expect(mesh.morphTargetInfluences).toHaveLength(FACE_MORPHS.length);
   });
 });

@@ -69,9 +69,12 @@ import {
 } from "../../events.js";
 import type { AvatarStageState } from "../../reducer.js";
 import {
+  RENDER_DEFAULTS,
   resolveRenderSettings,
   validateRenderSettings,
   type RenderIssue,
+  type RenderSettings,
+  type RenderStyle,
   type ResolvedRenderSettings,
 } from "../../render.js";
 import {
@@ -128,6 +131,7 @@ import {
   defaultVrmModelLoader,
   defaultVrmViewportFactory,
   loadVrmModel,
+  modelHasToonMaterials,
   VrmRuntimeLoadError,
   type LoadedVrmModel,
   type VrmBoneNodeLike,
@@ -247,8 +251,15 @@ export interface VrmAdapterDiagnostics {
   issues: VrmManifestIssue[];
   /** Motion rig diagnostics (rest pose, active expression, blink). */
   motion: VrmMotionDiagnostics;
-  /** Current resolved render settings (0.7.0; defaults are Soft / today's look). */
+  /** Current resolved render settings (0.7.0; built-in style follows the model since 0.12.1). */
   render: ResolvedRenderSettings;
+  /**
+   * Effective built-in style (0.12.1, D309): `"anime"` when the loaded model
+   * has at least one toon material (`VRMC_materials_mtoon`), else `"pbr"`.
+   * It applies whenever render settings do not author `style`; an authored
+   * style from either tier still wins. `"pbr"` before a model is loaded.
+   */
+  builtInStyle: RenderStyle;
   /** Texture quality plan of the loaded model (0.8.0), or null before a load. */
   textureQuality: VrmTextureQualityDiagnostics | null;
 }
@@ -480,8 +491,12 @@ export class VrmAdapter implements StageAdapter {
   private lastCrossfadeMs: number;
   /** Blink switch (0.6.0): default on; applied to every rig the adapter creates. */
   private blinkEnabled = true;
-  /** Current resolved render settings (0.7.0); defaults are Soft / today's look. */
+  /** Current resolved render settings (0.7.0). */
   private renderSettings: ResolvedRenderSettings = resolveRenderSettings(null);
+  /** The last document/setRender input, kept so a model change can re-resolve. */
+  private renderInput: RenderSettings | null = null;
+  /** Model-derived built-in style (0.12.1, D309): anime with toon materials, else pbr. */
+  private builtInStyle: RenderStyle = RENDER_DEFAULTS.style;
   /** Current camera view request (D295, 0.9.0); kept across garment/stance changes. */
   private viewRequest: VrmViewRequest = { kind: "body" };
 
@@ -565,13 +580,20 @@ export class VrmAdapter implements StageAdapter {
     const vrm = session?.primary.vrm ?? null;
     const rig = session?.rig ?? null;
     if (rig) {
+      rig.setSpeakingActive(state.speaking.active === true);
       // The stage only calls `transition()` when the state's pose changes. A
       // fresh rig (a new session) starts neutral, so bring it to the state's
-      // expression key first; an empty key leaves the rig as it is.
+      // expression key and intensity first; an empty key leaves the rig as it is.
       const key = state.expression.key;
-      if (typeof key === "string" && key !== "" && key !== rig.getExpressionKey()) {
+      const intensity = state.expression.intensity;
+      if (
+        typeof key === "string" &&
+        key !== "" &&
+        (key !== rig.getExpressionKey() ||
+          (typeof intensity === "number" && intensity !== rig.getExpressionIntensity()))
+      ) {
         try {
-          rig.setExpression(key, this.lastCrossfadeMs);
+          rig.setExpression(key, this.lastCrossfadeMs, intensity);
         } catch (cause) {
           this.warn(`vrm: expression update failed: ${errorMessage(cause)}`);
         }
@@ -587,6 +609,15 @@ export class VrmAdapter implements StageAdapter {
         vrm.update(dtSeconds);
       } catch (cause) {
         this.warn(`vrm: model update failed: ${errorMessage(cause)}`);
+      }
+    }
+    if (rig) {
+      // The VRM expression manager clears and reapplies its bound morphs in
+      // `vrm.update`; raw face-channel morphs go on after it.
+      try {
+        rig.applyFace();
+      } catch (cause) {
+        this.warn(`vrm: face update failed: ${errorMessage(cause)}`);
       }
     }
     this.draw(dtSeconds);
@@ -642,13 +673,18 @@ export class VrmAdapter implements StageAdapter {
     }
   }
 
-  /** Pose channel: blend the rig toward the state's expression key. */
+  /** Pose channel: blend the rig toward the state's expression key and intensity. */
   transition(state: AvatarStageState, options: TransitionOptions): void {
     if (this.destroyed) return;
     this.lastCrossfadeMs = options.crossfadeMs;
     const rig = this.session?.rig ?? null;
     if (!rig) return;
-    rig.setExpression(state.expression.key, options.crossfadeMs);
+    rig.setSpeakingActive(state.speaking.active === true);
+    rig.setExpression(
+      state.expression.key,
+      options.crossfadeMs,
+      state.expression.intensity,
+    );
   }
 
   /**
@@ -678,9 +714,18 @@ export class VrmAdapter implements StageAdapter {
     for (const issue of issues) {
       this.warn(`vrm: render ${issue.path}: ${issue.message}`);
     }
-    this.renderSettings = resolveRenderSettings(parsed.render);
+    this.renderInput = parsed.render;
+    this.recomputeRender();
     this.pushRender();
     this.draw(0);
+  }
+
+  /**
+   * The effective built-in style of the loaded model (0.12.1, D309): `"anime"`
+   * when the appearance has at least one toon material, else `"pbr"`.
+   */
+  getBuiltInStyle(): RenderStyle {
+    return this.builtInStyle;
   }
 
   /**
@@ -836,6 +881,7 @@ export class VrmAdapter implements StageAdapter {
         light: { ...this.renderSettings.light },
         tone: { ...this.renderSettings.tone },
       },
+      builtInStyle: this.builtInStyle,
       textureQuality: this.textureDiagnostics(),
     };
   }
@@ -894,6 +940,8 @@ export class VrmAdapter implements StageAdapter {
     existing.state = target.state;
     existing.libraryItemId = look.libraryItemId;
     existing.hiddenNodes = hidden;
+    if (existing.rig) this.appendMissingMorphIssues(existing.rig, look);
+    this.evaluateBuiltInStyle([existing.primary, ...existing.garments.map((garment) => garment.model)]);
     this.setDocumentRender(target.renderRaw);
     this.status = "ready";
     this.pushRender();
@@ -1160,6 +1208,7 @@ export class VrmAdapter implements StageAdapter {
       authoredVisibility,
       rig: null,
     });
+    this.evaluateBuiltInStyle([model]);
     this.setDocumentRender(target.renderRaw);
     return true;
   }
@@ -1277,6 +1326,10 @@ export class VrmAdapter implements StageAdapter {
     };
     this.applyGarmentHides(session);
     this.replaceSession(session);
+    this.evaluateBuiltInStyle([
+      bodyModel,
+      ...loadedGarments.map((garment) => garment.model),
+    ]);
     this.setDocumentRender(target.renderRaw);
     return true;
   }
@@ -1544,6 +1597,7 @@ export class VrmAdapter implements StageAdapter {
     this.clearSession();
     next.rig = this.createRig(next.primary, next.manifest);
     this.session = next;
+    if (next.rig) this.appendMissingMorphIssues(next.rig, next.manifest);
   }
 
   private clearSession(): void {
@@ -1553,6 +1607,27 @@ export class VrmAdapter implements StageAdapter {
     session.rig = null;
     for (const garment of session.garments) safeDispose(garment.model);
     safeDispose(session.primary);
+    this.builtInStyle = RENDER_DEFAULTS.style;
+    this.recomputeRender();
+  }
+
+  /**
+   * Decide the built-in style from the loaded models (0.12.1, D309): `"anime"`
+   * when at least one carries a toon material (`VRMC_materials_mtoon`), else
+   * `"pbr"`. The current render input is re-resolved so an absent `style`
+   * follows the model while an authored one stays.
+   */
+  private evaluateBuiltInStyle(models: readonly LoadedVrmModel[]): void {
+    const next: RenderStyle = models.some((model) => modelHasToonMaterials(model.root))
+      ? "anime"
+      : "pbr";
+    this.builtInStyle = next;
+    this.recomputeRender();
+  }
+
+  /** Resolve the last render input against the current model-derived built-in style. */
+  private recomputeRender(): void {
+    this.renderSettings = resolveRenderSettings(this.renderInput, this.builtInStyle);
   }
 
   /**
@@ -1563,33 +1638,82 @@ export class VrmAdapter implements StageAdapter {
   private createRig(model: LoadedVrmModel, manifest: VrmManifest | null): VrmMotionRig | null {
     const vrm = model.vrm ?? null;
     if (!vrm) return null;
-    if (vrm.humanoid == null && vrm.expressionManager == null) return null;
+    const hasFaceGrammar =
+      (manifest?.expressions.size ?? 0) > 0 ||
+      (manifest?.visemes.size ?? 0) > 0 ||
+      manifest?.blink != null;
+    if (vrm.humanoid == null && vrm.expressionManager == null && !hasFaceGrammar) return null;
     const maps = readChannelMaps(manifest?.raw);
     const rig = new VrmMotionRig(vrm, {
       idle: this.motion.idle,
       random: this.motion.random,
       expressionMap: maps.expressionMap,
       visemeMap: maps.visemeMap,
+      expressions: manifest?.expressions,
+      visemes: manifest?.visemes,
+      blink: manifest?.blink ?? null,
+      root: model.root,
     });
     if (!this.blinkEnabled) rig.setBlinkEnabled(false);
     return rig;
   }
 
+  /** The first manifest location referencing a morph name (for missing-morph issues). */
+  private morphReferencePath(manifest: VrmManifest | null, morph: string): string {
+    if (!manifest) return "morphs";
+    for (const [key, spec] of manifest.expressions) {
+      if (Object.prototype.hasOwnProperty.call(spec.morphs, morph)) {
+        return `expressions.${key}.morphs.${morph}`;
+      }
+      if (Object.prototype.hasOwnProperty.call(spec.mouth, morph)) {
+        return `expressions.${key}.mouth.${morph}`;
+      }
+    }
+    for (const [key, spec] of manifest.visemes) {
+      if (Object.prototype.hasOwnProperty.call(spec.morphs, morph)) {
+        return `visemes.${key}.morphs.${morph}`;
+      }
+    }
+    if (manifest.blink?.morphs && Object.prototype.hasOwnProperty.call(manifest.blink.morphs, morph)) {
+      return `blink.morphs.${morph}`;
+    }
+    return "morphs";
+  }
+
+  /** Append one structured issue per raw morph name the loaded model lacks. */
+  private appendMissingMorphIssues(rig: VrmMotionRig, manifest: VrmManifest | null): void {
+    const missing = rig.getMissingMorphNames();
+    if (missing.length === 0) return;
+    const issues: VrmManifestIssue[] = missing.map((morph) => ({
+      code: "missing_morph",
+      severity: "warning",
+      path: this.morphReferencePath(manifest, morph),
+      message: `morph "${morph}" is not on the model; skipped`,
+    }));
+    this.issues = [...this.issues, ...issues];
+    for (const issue of issues) {
+      this.log(`vrm: ${issue.severity} (${issue.code}): ${issue.message}`);
+    }
+  }
+
   /**
    * Validate and remember `document.render` at mount (0.7.0). Absent/null is
-   * the built-in default (Soft, today's look); invalid fields are dropped with
-   * a warning and the rest applies.
+   * the built-in default, which follows the model since 0.12.1 (Anime for a
+   * toon model, else Soft); an authored `style` always wins. Invalid fields are
+   * dropped with a warning and the rest applies.
    */
   private setDocumentRender(raw: unknown): void {
     if (raw === undefined || raw === null) {
-      this.renderSettings = resolveRenderSettings(null);
+      this.renderInput = null;
+      this.recomputeRender();
       return;
     }
     const result = validateRenderSettings(raw);
     for (const issue of result.issues) {
       this.warn(`vrm: render ${issue.path}: ${issue.message}`);
     }
-    this.renderSettings = resolveRenderSettings(result.settings);
+    this.renderInput = result.settings;
+    this.recomputeRender();
   }
 
   /** Hand the current resolved render settings to the viewport (if it takes them). */

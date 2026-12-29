@@ -428,6 +428,7 @@ describe("toWireState", () => {
     expect(Object.keys(wire).sort()).toEqual(
       [
         "appearance_binding_id",
+        "built_in_style",
         "entity_id",
         "expression_key",
         "expression_set",
@@ -451,6 +452,7 @@ describe("toWireState", () => {
       thinking: false,
       last_event_at: 6,
       warnings: 0,
+      built_in_style: null,
       speaking: { active: false, amplitude: 0.5, viseme: "aa" },
       view: {
         current: { center: [0.5, 0.5], scale: 1 },

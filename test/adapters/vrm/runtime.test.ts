@@ -36,6 +36,7 @@ import {
   defaultVrmModelLoader,
   defaultVrmViewportFactory,
   loadVrmModel,
+  modelHasToonMaterials,
   type VrmBytesFetch,
 } from "../../../src/adapters/vrm/runtime.js";
 
@@ -188,6 +189,33 @@ describe("loadVrmModel (three + three-vrm, mocked)", () => {
     const model = await defaultVrmModelLoader("/api/avatar/assets/legacy.glb", "glb");
     expect(mocks.state.loadAsync).toHaveBeenCalledWith("/api/avatar/assets/legacy.glb");
     expect(model.root).toBe(gltfScene.scene);
+  });
+});
+
+describe("modelHasToonMaterials (0.12.1)", () => {
+  it("is true when a node carries an MToon material (single or in a list)", () => {
+    const single = {
+      children: [{ material: { isMToonMaterial: true } }],
+    };
+    const listed = {
+      children: [
+        {
+          children: [{ material: [{ isMToonMaterial: false }, { isMToonMaterial: true }] }],
+        },
+      ],
+    };
+    expect(modelHasToonMaterials(single as never)).toBe(true);
+    expect(modelHasToonMaterials(listed as never)).toBe(true);
+  });
+
+  it("is false without a toon material or without a root", () => {
+    expect(modelHasToonMaterials(null)).toBe(false);
+    expect(modelHasToonMaterials(undefined)).toBe(false);
+    expect(
+      modelHasToonMaterials({
+        children: [{ material: { isMToonMaterial: false } }, { children: [] }],
+      } as never),
+    ).toBe(false);
   });
 });
 

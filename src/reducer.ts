@@ -30,6 +30,7 @@ import {
   type ViewChangePayload,
 } from "./events.js";
 import { documentLookId, parseAppearanceDocument } from "./document.js";
+import type { RenderStyle } from "./render.js";
 import { normalizeViseme, type Viseme } from "./viseme.js";
 import {
   VIEW_BODY_NAME,
@@ -77,6 +78,13 @@ export interface StageExpressionState {
   set: string | null;
   /** `"turn"` | `"idle"` | null when the engine did not attribute the selection. */
   source: string | null;
+  /**
+   * Engine intensity on the stage's 0..1 scale (0.11.0, D303): the engine's
+   * `dominant_intensity` (0..10) divided by 10 and clamped; `1` when absent.
+   */
+  intensity: number;
+  /** Engine `dominant_emotion` telemetry, when present (0.11.0). */
+  dominantEmotion: string | null;
   /** Attribution pass-through (empty when the engine omitted it). */
   entityId: string | null;
   messageId: string | null;
@@ -143,6 +151,13 @@ export interface AvatarStageState {
   vocabulary: StageVocabulary | null;
   /** Zoom/view state (0.2.0): eased current view, target and gesture override. */
   view: StageViewState;
+  /**
+   * Effective built-in render style reported by the mounted adapter (0.12.1,
+   * D309): `"anime"` when the loaded model has at least one toon material,
+   * else `"pbr"`; `null` when the adapter reports none (Rive, sheet, before a
+   * model load). The host reads it as the avatar's own default style.
+   */
+  builtInStyle: RenderStyle | null;
 }
 
 /** State shape alias used by the spec (`{expression, stance, appearance, ...}`). */
@@ -163,6 +178,8 @@ export function createInitialState(options: InitialStateOptions = {}): AvatarSta
       key: NEUTRAL_EXPRESSION_KEY,
       set: null,
       source: null,
+      intensity: 1,
+      dominantEmotion: null,
       entityId: null,
       messageId: null,
     },
@@ -175,6 +192,7 @@ export function createInitialState(options: InitialStateOptions = {}): AvatarSta
     warnings: [],
     vocabulary: options.vocabulary ?? null,
     view: initialViewState(),
+    builtInStyle: null,
   };
 }
 
@@ -214,6 +232,23 @@ function clampAmplitude(value: unknown): number | null {
   if (value < 0) return 0;
   if (value > 1) return 1;
   return value;
+}
+
+/**
+ * Engine `dominant_intensity` (0..10, D303) on the stage's 0..1 scale.
+ * Absent or malformed values mean full strength (`1`) for 0.4.0 compatibility.
+ */
+function expressionIntensity(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return 1;
+  if (value <= 0) return 0;
+  if (value >= 10) return 1;
+  return value / 10;
+}
+
+function dominantEmotionOf(payload: CharacterExpressionPayload): string | null {
+  return typeof payload.dominant_emotion === "string" && payload.dominant_emotion.trim() !== ""
+    ? payload.dominant_emotion.trim()
+    : null;
 }
 
 function addWarning(
@@ -389,6 +424,8 @@ export function reduce(state: AvatarStageState, event: StageEvent): AvatarStageS
         source: typeof payload.source === "string" && payload.source !== ""
           ? payload.source
           : state.expression.source,
+        intensity: expressionIntensity(payload.dominant_intensity),
+        dominantEmotion: dominantEmotionOf(payload),
         entityId: typeof payload.entity_id === "string" && payload.entity_id !== ""
           ? payload.entity_id
           : state.expression.entityId,
@@ -824,6 +861,8 @@ export function applySnapshot(
         key: resolved.key === "" ? next.expression.key : resolved.key,
         set: anchor.expression_set ?? next.expression.set,
         source: anchor.source ?? next.expression.source,
+        intensity: expressionIntensity(anchor.dominant_intensity),
+        dominantEmotion: dominantEmotionOf(anchor),
         entityId: anchor.entity_id ?? next.expression.entityId,
         messageId: anchor.message_id ?? next.expression.messageId,
       },
