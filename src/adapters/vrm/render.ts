@@ -25,17 +25,13 @@
  * native MToon outline material three-vrm generates. A model that carries no
  * toon material falls back to Toon and warns once per model.
  *
- * Material kinds are told apart from the material and node names. The names
- * were read from the two Draconia VRMs and their garment GLBs:
- *
- *   - face:  `KK cf_m_face_00`
- *   - skin:  `KK cf_m_body` (Body, body_cover_mune, body_cover_top)
- *   - hair:  `KK cf_m_hair_*` (Hair Outfit 00 MalfoyDraco)
- *   - eyes and brows: `KK cf_m_mayuge_00`, `cf_m_eyeline_*`,
- *     `cf_m_sirome_00`, `cf_m_hitomi_*`, `cf_m_noseline_00`
- *   - cloth: `KK cf_m_top_*`, `cf_m_bot_*`, `cf_m_bra_*`, `cf_m_shorts_*`,
- *     `cf_m_socks_*`, `cf_m_shoes_*`, `KK acs_m_schandbag *`
- *   - other: `cf_m_tooth`, `cf_m_tang` (mouth/tongue)
+ * Material kinds are told apart by plain English words in the material's name
+ * and then the node's name: `face`, `skin`, `hair`, an eye word (`eye`, `brow`,
+ * `lash`, `nose`), a cloth word (`cloth`, `dress`, `shirt`, `jacket`, `skirt`,
+ * `bottom`, `bra`, `panties`, `shorts`, `socks`, `shoes`, `glove`, `bag`,
+ * `accessory`, `garment`, `outfit`) or a mouth word (`tooth`, `teeth`,
+ * `tongue`, `mouth`). A node named `body` or starting with `body_` is skin. A
+ * model's exporter names its materials and nodes in this vocabulary.
  *
  * Eyes (eyelines, eye whites, iris, brows, nose line) are always lit with no
  * outline and no rim in the toon styles; the face has no outline.
@@ -94,48 +90,32 @@ function includesAny(text: string, tokens: readonly string[]): boolean {
   return false;
 }
 
-const EYE_TOKENS = [
-  "mayuge",
-  "eyeline",
-  "eyelash",
-  "lash",
-  "sirome",
-  "hitomi",
-  "eye",
-  "brow",
-  "noseline",
-] as const;
+const EYE_TOKENS = ["eye", "brow", "lash", "nose"] as const;
 
 const CLOTH_TOKENS = [
-  "cf_m_top",
-  "cf_m_bot",
-  "cf_m_bra",
-  "cf_m_shorts",
-  "cf_m_socks",
-  "cf_m_shoes",
-  "acs_m_",
-  "top_deco",
-  "top_inner",
-  "top_d",
-  "heteacher",
-  "panties",
-  "shorts",
-  "socks",
-  "shoes",
   "cloth",
   "dress",
   "shirt",
   "jacket",
   "skirt",
+  "bottom",
+  "bra",
+  "panties",
+  "shorts",
+  "socks",
+  "shoes",
   "glove",
-  "earring",
+  "bag",
+  "accessory",
   "garment",
-  "outfit_",
+  "outfit",
 ] as const;
 
+const OTHER_TOKENS = ["tooth", "teeth", "tongue", "mouth"] as const;
+
 /**
- * Classify one material by its material name and node name (the Anime card
- * naming rules observed in the Draconia VRMs and garment GLBs).
+ * Classify one material by its material name and node name (plain English
+ * words; a model's exporter names its materials and nodes in this vocabulary).
  */
 export function classifyVrmMaterial(
   materialName?: string | null,
@@ -144,28 +124,21 @@ export function classifyVrmMaterial(
   const mat = lower(materialName);
   const node = lower(nodeName);
 
-  if (mat.includes("cf_m_face") || mat.includes("face")) return "face";
-  if (mat.includes("cf_m_body") || mat.includes("skin") || mat.includes("cf_m_bnip")) {
-    return "skin";
-  }
+  if (mat.includes("face")) return "face";
+  if (mat.includes("skin")) return "skin";
   if (mat.includes("hair")) return "hair";
   if (includesAny(mat, EYE_TOKENS)) return "eyes";
   if (includesAny(mat, CLOTH_TOKENS)) return "cloth";
-  if (includesAny(mat, ["tooth", "tang", "tongue", "mouth"])) return "other";
+  if (includesAny(mat, OTHER_TOKENS)) return "other";
 
   if (node.includes("hair")) return "hair";
   if (includesAny(node, EYE_TOKENS)) return "eyes";
   if (includesAny(node, CLOTH_TOKENS)) return "cloth";
   if (node.includes("face")) return "face";
-  if (
-    mat.includes("body") ||
-    node === "body" ||
-    node.startsWith("body_") ||
-    node.startsWith("bodyroot") ||
-    node.includes("body_cover")
-  ) {
+  if (node.includes("skin") || node === "body" || node.startsWith("body_")) {
     return "skin";
   }
+  if (includesAny(node, OTHER_TOKENS)) return "other";
   return "other";
 }
 

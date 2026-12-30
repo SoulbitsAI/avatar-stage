@@ -22,15 +22,17 @@ import type {
   VrmModelLoader,
   VrmNodeLike,
   VrmSkeletonLike,
+  VrmSpringBoneManagerLike,
   VrmViewport,
   VrmViewportFactory,
 } from "../../../src/adapters/vrm/runtime.js";
 import type { VrmViewRequest } from "../../../src/adapters/vrm/framing.js";
 
-/** One fake bone. */
+/** One fake bone (with a quaternion a fake spring runtime can rotate). */
 export class FakeBone implements VrmBoneLike {
   name: string;
   visible = true;
+  quaternion = { x: 0, y: 0, z: 0, w: 1 };
 
   constructor(name: string) {
     this.name = name;
@@ -325,6 +327,58 @@ export function fakeMotionVrm(options: {
   return {
     humanoid: options.humanoid ?? null,
     expressionManager: options.expressionManager ?? null,
+  };
+}
+
+/**
+ * A fake three-vrm spring bone manager (0.13.0): records every `update(delta)`
+ * and counts `reset()` / `setInitState()` calls. An optional `onUpdate` hook
+ * lets a test rotate a simulated bone during `update`.
+ */
+export class FakeSpringBoneManager implements VrmSpringBoneManagerLike {
+  readonly updates: number[] = [];
+  resets = 0;
+  initStates = 0;
+  onUpdate: ((deltaSeconds: number) => void) | null = null;
+  resetError: Error | null = null;
+
+  update(deltaSeconds: number): void {
+    this.updates.push(deltaSeconds);
+    this.onUpdate?.(deltaSeconds);
+  }
+
+  reset(): void {
+    this.resets += 1;
+    if (this.resetError) throw this.resetError;
+  }
+
+  setInitState(): void {
+    this.initStates += 1;
+  }
+}
+
+/**
+ * A fake `VRM` whose `update(delta)` forwards to a fake spring bone manager
+ * (matching three-vrm's `VRM.update` calling `springBoneManager.update`).
+ */
+export function fakeSpringVrm(options: {
+  manager: FakeSpringBoneManager;
+  root?: FakeNode;
+  humanoid?: FakeHumanoid | null;
+  expressionManager?: FakeExpressionManager | null;
+  springBoneManager?: FakeSpringBoneManager | null;
+}): VrmLike {
+  const manager = options.springBoneManager === undefined
+    ? options.manager
+    : options.springBoneManager;
+  return {
+    scene: options.root,
+    humanoid: options.humanoid ?? null,
+    expressionManager: options.expressionManager ?? null,
+    ...(manager ? { springBoneManager: manager } : {}),
+    update: (deltaSeconds: number) => {
+      manager?.update(deltaSeconds);
+    },
   };
 }
 

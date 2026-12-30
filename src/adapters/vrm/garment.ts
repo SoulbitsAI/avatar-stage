@@ -124,17 +124,39 @@ function indexByName(roots: readonly VrmNodeLike[]): Map<string, VrmNodeLike[]> 
   return byName;
 }
 
-/** The first skeleton found on `root` (a skinned mesh's skeleton), or null. */
-export function findSkeleton(root: VrmNodeLike): VrmSkeletonLike | null {
-  let found: VrmSkeletonLike | null = null;
+/** Every distinct non-empty skeleton found on `root`, in walk order (0.13.0). */
+export function findSkeletons(root: VrmNodeLike): VrmSkeletonLike[] {
+  const found: VrmSkeletonLike[] = [];
+  const seen = new Set<VrmSkeletonLike>();
   walkNodes(root, (node) => {
-    if (found) return;
     const skeleton = node.skeleton;
-    if (skeleton && Array.isArray(skeleton.bones) && skeleton.bones.length > 0) {
-      found = skeleton;
-    }
+    if (!skeleton || !Array.isArray(skeleton.bones) || skeleton.bones.length === 0) return;
+    if (seen.has(skeleton)) return;
+    seen.add(skeleton);
+    found.push(skeleton);
   });
   return found;
+}
+
+/**
+ * The first skeleton found on `root` (a skinned mesh's skeleton), or null.
+ * Given a bone name (0.13.0), the first skeleton under `root` that owns a
+ * bone of that name — whichever of the body's skeletons it is — or null when
+ * none owns it.
+ */
+export function findSkeleton(root: VrmNodeLike, boneName?: string): VrmSkeletonLike | null {
+  const skeletons = findSkeletons(root);
+  if (boneName === undefined) return skeletons[0] ?? null;
+  for (const skeleton of skeletons) {
+    if (
+      skeleton.bones.some(
+        (bone) => typeof bone.name === "string" && bone.name === boneName,
+      )
+    ) {
+      return skeleton;
+    }
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -263,25 +285,34 @@ export interface GarmentAttachResult {
 
 /**
  * Attach a garment to the body: re-bind every skinned mesh to the body's
- * skeleton and add the garment root under the body root.
+ * skeleton(s) and add the garment root under the body root.
  *
  * The garment skeleton's `bones` array is replaced, in the garment's own joint
  * order, with the body's bones of the same name — the skin indices keep their
- * meaning and the garment follows the body's animation. A garment bone with no
- * same-named body bone is kept as-is (the armature comparison already warned).
+ * meaning and the garment follows the body's animation. `bodySkeleton` is one
+ * skeleton or every skeleton of the body (0.13.0): bones are looked up by name
+ * across all of them, so a bone owned by a second body skeleton is still the
+ * body's own bone. A garment bone with no same-named body bone is kept as-is
+ * (the armature comparison already warned).
  */
 export function attachGarment(
   bodyRoot: VrmNodeLike,
   garmentRoot: VrmNodeLike,
-  bodySkeleton: VrmSkeletonLike | null,
+  bodySkeleton: VrmSkeletonLike | readonly VrmSkeletonLike[] | null,
 ): GarmentAttachResult {
   let skinnedMeshes = 0;
   let rebound = 0;
   let missingBones = 0;
 
+  const bodySkeletons: readonly VrmSkeletonLike[] =
+    bodySkeleton === null
+      ? []
+      : Array.isArray(bodySkeleton)
+        ? (bodySkeleton as readonly VrmSkeletonLike[])
+        : [bodySkeleton as VrmSkeletonLike];
   const bodyBones = new Map<string, VrmBoneLike>();
-  if (bodySkeleton) {
-    for (const bone of bodySkeleton.bones) {
+  for (const bodySkeletonEntry of bodySkeletons) {
+    for (const bone of bodySkeletonEntry.bones) {
       const name = typeof bone.name === "string" ? bone.name : "";
       if (name !== "" && !bodyBones.has(name)) bodyBones.set(name, bone);
     }
@@ -292,7 +323,7 @@ export function attachGarment(
     const isSkinned = node.isSkinnedMesh === true || (skeleton !== undefined && skeleton !== null);
     if (!isSkinned) return;
     skinnedMeshes += 1;
-    if (!skeleton || !Array.isArray(skeleton.bones) || !bodySkeleton) return;
+    if (!skeleton || !Array.isArray(skeleton.bones) || bodySkeletons.length === 0) return;
     const mapped: VrmBoneLike[] = skeleton.bones.map((bone) => {
       const name = typeof bone.name === "string" ? bone.name : "";
       const match = name !== "" ? bodyBones.get(name) : undefined;

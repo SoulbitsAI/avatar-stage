@@ -475,6 +475,139 @@ wiring is pending.
 
 ## Version history
 
+- **0.14.0** — The pose probe: a test aid for the emulator motion run
+  (phase 7-5, 7-4's "gaze and head" first stone).
+
+  **What it is.** A test aid, not a look or behaviour setting: an additive
+  rotation probe on the humanoid `head` and `hips` bones, in degrees, set by
+  the host or a development route (`setPoseProbe`), absent from every manifest,
+  `RenderSettings` and persisted state. The style is Anime; the probe is for
+  measuring the spring bone motion live.
+
+  **Action and validation.** `setPoseProbe` takes
+  `{ headYaw?, headPitch?, headRoll?, hipsYaw? }` in degrees: absent or `null`
+  is 0; the head axes clamp to ±60° and `hipsYaw` to ±45°; a non-number field
+  is dropped with one `invalid_pose_probe` warning (once per field) and the
+  rest applies. `Stage.setPoseProbe(action)` queues the stage-local action;
+  `StageAdapter.setPoseProbe` is optional (Rive and sheet ignore it).
+
+  **Motion rig.** In `src/adapters/vrm/motion.ts` the probe rotations are added
+  each frame after the rest pose and the idle and before `vrm.update`, on the
+  normalized humanoid `head` (`headYaw` about Y, `headPitch` about X,
+  `headRoll` about Z) and `hips` (`hipsYaw` about Y) bones — the axes the idle
+  already uses. The applied value approaches the target exponentially with a
+  120 ms time constant (`POSE_PROBE_TIME_CONSTANT_MS`), frame-rate independent
+  on the rig's real delta; nothing resets the springs on its account.
+
+  **Lifecycle and reports.** Zero unless set; a look change builds a new
+  session whose rig starts at zero; `setPoseProbe({})` zeroes it at once; it is
+  not persisted. `snapshot().poseProbe` and the adapter/motion diagnostics
+  carry the applied probe in degrees.
+
+  **Implementation.** `src/events.ts` (action, parser, limits, issue type),
+  `src/reducer.ts` (state field, action warning), `src/stage.ts` (dispatch and
+  snapshot mirror), `src/adapter.ts` (optional methods), `src/adapters/vrm/`
+  `motion.ts` and `adapter.ts` (rig, smoothing, diagnostics, lifecycle). No
+  change to the render contract or any manifest; `package.json` and its lock
+  at `0.14.0`.
+
+  **Tests.** 821 tests in 48 files passing (the 811 existing stay green plus 10
+  new in `test/adapters/vrm/pose-probe.test.ts`: validation and clamping,
+  reduction warnings, the four rotations on the right bones after idle, the
+  120 ms frame-rate-independent smoothing and immediate clear, clamping and
+  missing bones, no spring resets, diagnostics and snapshot reports, and a
+  look change clearing the probe). **Verification.** `npm.cmd run typecheck`
+  clean; `npm.cmd test -- --run` clean; `npm.cmd run build` clean; work
+  uncommitted.
+
+- **0.13.1** — The material classifier speaks only generic English words
+  (phase 7-6a, D311).
+
+  **Rule. The convention.** Toon and Anime tell the six material kinds apart
+  only by plain English words in the material's name, then the node's name. A
+  model's exporter names its materials and nodes in this vocabulary; the
+  classifier carries no source-model terms:
+
+  - `face`: contains `face`
+  - `skin`: contains `skin`; a node named `body` or starting with `body_`
+  - `hair`: contains `hair`
+  - `eyes`: one of `eye`, `brow`, `lash`, `nose`
+  - `cloth`: one of `cloth`, `dress`, `shirt`, `jacket`, `skirt`, `bottom`,
+    `bra`, `panties`, `shorts`, `socks`, `shoes`, `glove`, `bag`, `accessory`,
+    `garment`, `outfit`
+  - `other`: one of `tooth`, `teeth`, `tongue`, `mouth`
+
+  A name that matches none keeps today's default (`other`). The per-kind rules,
+  outline, shade and rim scales are unchanged. A shape used by a face block is
+  named `eyes_…`, `brows_…` or `mouth_…`, so the face channel finds its group by
+  name (the manifest's explicit `mouth` and `brows` keys remain the first word
+  on a group).
+
+  **Implementation.** `src/adapters/vrm/render.ts`: the token lists and comment
+  now carry only the generic words; the source-model terms are gone. The
+  `classifyFaceMorph` comment in `src/adapters/vrm/face.ts` states the shape
+  naming convention; its logic is unchanged.
+  **Tests.** 811 tests in 47 files passing (the 807 existing stay green plus 4
+  new: generic-word, default, node-fallback classification; a guard test that
+  scans every file under `src` for source-model fragments; and shape-name
+  classification and a graded eyes/brows group-routing test).
+  **Verification.** `npm.cmd run typecheck` clean; `npm.cmd test -- --run`
+  clean; the build is deferred (dist is left at 0.13.0 for the on-going proof),
+  work uncommitted.
+
+- **0.13.0** — Spring bone update and resets; garments follow simulated bones
+  (phase 7-5 B1, B2, B4).
+
+  **Rule. The clamp.** The seconds handed to `vrm.update` are at most 50 ms a
+  frame (`VRM_MAX_SPRING_STEP_SECONDS = 0.05`, exported from
+  `@soulbitsai/avatar-stage/adapters/vrm`); the motion rig keeps the frame's
+  real delta. A stall, a hidden tab or a slow frame therefore advances the
+  spring bones by at most one 50 ms step instead of a leap. The frame order is
+  unchanged: the rig, then `vrm.update`, then the face (`applyFace` after it).
+
+  **Rule. The resets.** The springs return to their rest state when the pose
+  jumps: on a stance change (once, in the frame the new stance is applied), on
+  a mount (the model shown again after it was hidden), and on the explicit
+  `VrmAdapter.resetSpringBones()` call that a teleport will use later. The
+  adapter tracks the applied stance from the loaded document and in
+  `transition()`/`update()`, calling the spring manager's `reset()` through the
+  structural `springBoneManager` seam; a model without springs or a fake
+  without the seam is a no-op. A look change builds a new model and runtime
+  (its own reset). A form S state reuse and a garment switch change no pose
+  and reset nothing. A reset error is warned once and contained.
+
+  **Rule. Garments follow.** A garment mesh's skeleton holds the body's own
+  bone objects, by name, whichever of the body's skeletons owns the bone: the
+  adapter gathers all body skeletons (`findSkeletons`), `findSkeleton(root,
+  boneName?)` finds the skeleton that owns a named bone, and `attachGarment`
+  accepts one skeleton or all of them, building its name → bone map across
+  them. A bone the body lacks stays the garment's own (rigid), as today, and a
+  simulated bone the garment names carries the garment with it.
+
+  **Implementation.** `src/adapters/vrm/runtime.ts`: `VrmSpringBoneManagerLike`
+  (`update?`, `reset?`, `setInitState?`) and `VrmLike.springBoneManager`.
+  `src/adapters/vrm/adapter.ts`: the exported
+  `VRM_MAX_SPRING_STEP_SECONDS`, the clamp on the delta given to `vrm.update`,
+  the stance bookkeeping, the reset helper, the reset in `mount()`, the public
+  `resetSpringBones()`, and the all-skeletons body lookup in
+  `loadFormBAtCap`. `src/adapters/vrm/garment.ts`: `findSkeletons`,
+  `findSkeleton`'s optional bone name, and `attachGarment` over one or more
+  body skeletons. `src/adapters/vrm/index.ts` re-exports them. No core stage
+  API, render contract or manifest change; `package.json` and its lock at
+  `0.13.0`.
+
+  **Tests.** 807 tests in 46 files passing (the 795 existing stay green plus 12
+  new: `test/adapters/vrm/physics.test.ts` with `FakeSpringBoneManager` and
+  `fakeSpringVrm` in `fakes.ts` covering the 50 ms clamp on a 5 s gap, normal
+  frames, the rig's real delta, one reset on a stance change and none after or
+  on an expression change, mount and explicit resets, no reset on form S reuse
+  or a garment switch, a fresh runtime after a look change, a spring-less
+  model unchanged, and a garment following a simulated joint across two body
+  skeletons; plus `test/adapters/vrm/garment.test.ts` for the named-bone
+  lookup and the two-skeleton bind). **Verification.** `npm.cmd run typecheck`
+  clean; `npm.cmd test -- --run` clean; `npm.cmd run build` clean; work
+  uncommitted.
+
 - **0.12.2** — The blink yields to closed eyes (phase 7-4a, D310).
 
   **Rule.** While the expression has the eyes closed — a `closesEyes` grade is

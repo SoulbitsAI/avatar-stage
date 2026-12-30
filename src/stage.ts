@@ -43,10 +43,13 @@ import {
   STAGE_LOCAL_EVENT_TYPE,
   parseSetBlinkPayload,
   parseSetGarmentsPayload,
+  parseSetPoseProbePayload,
   parseSetRenderPayload,
   type AvatarStateSnapshot,
+  type PoseProbeAngles,
   type SetBlinkPayload,
   type SetGarmentsPayload,
+  type SetPoseProbePayload,
   type SetRenderPayload,
 } from "./events.js";
 import { normalizeViseme } from "./viseme.js";
@@ -269,6 +272,12 @@ export interface Stage {
    * wins, `null` returns to the built-in Soft look.
    */
   setRender(action: SetRenderPayload): void;
+  /**
+   * The pose probe (0.14.0, a test aid): set additive head/hips rotations in
+   * degrees; `{}` clears to zero at once. Not persisted and not a manifest or
+   * render setting; adapters without a 3D rig ignore it.
+   */
+  setPoseProbe(action: SetPoseProbePayload): void;
   /** Stop, release the adapter. Idempotent. */
   destroy(): void;
 }
@@ -671,6 +680,34 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
     state = { ...state, builtInStyle: reported };
   };
 
+  const zeroPoseProbe = (): PoseProbeAngles => ({
+    headYaw: 0,
+    headPitch: 0,
+    headRoll: 0,
+    hipsYaw: 0,
+  });
+  const poseProbeEqual = (a: PoseProbeAngles, b: PoseProbeAngles): boolean =>
+    a.headYaw === b.headYaw &&
+    a.headPitch === b.headPitch &&
+    a.headRoll === b.headRoll &&
+    a.hipsYaw === b.hipsYaw;
+
+  /**
+   * Mirror the adapter's applied pose probe into `snapshot().poseProbe`
+   * (0.14.0). Adapters that ignore the probe report zeros (or nothing).
+   */
+  const syncPoseProbe = (): void => {
+    let reported: PoseProbeAngles | null = null;
+    try {
+      reported = adapter?.getPoseProbe?.() ?? null;
+    } catch {
+      reported = null;
+    }
+    const next = reported ?? zeroPoseProbe();
+    if (poseProbeEqual(state.poseProbe, next)) return;
+    state = { ...state, poseProbe: next };
+  };
+
   /**
    * Remember a loaded appearance and re-resolve the view target against its
    * presets: a named target follows the new preset table; explicit geometry is
@@ -711,6 +748,7 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
       adapter?.setView(cloneViewPreset(state.view.target), { durationMs: 0 });
     }
     syncBuiltInStyle();
+    syncPoseProbe();
   };
 
   /**
@@ -872,6 +910,10 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
           const action = parseSetRenderPayload(event.payload);
           next = reduce(next, event);
           if (action) adapter?.setRender?.(action);
+        } else if (event.type === STAGE_LOCAL_EVENT_TYPE.SET_POSE_PROBE) {
+          const action = parseSetPoseProbePayload(event.payload);
+          next = reduce(next, event);
+          if (action) adapter?.setPoseProbe?.(action);
         } else {
           next = reduce(next, event);
         }
@@ -981,6 +1023,7 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
         stop();
       }
     }
+    syncPoseProbe();
   };
 
   const scheduleNext = (): void => {
@@ -1051,6 +1094,7 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
         throw new StageError("mount_failed", "adapter failed to mount", { cause });
       }
       syncBuiltInStyle();
+      syncPoseProbe();
     },
     setSpeaking: (viseme, amplitude) => {
       emit({
@@ -1112,6 +1156,13 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
     setRender: (action) => {
       emit({
         type: STAGE_LOCAL_EVENT_TYPE.SET_RENDER,
+        payload: action,
+        t: clock(),
+      });
+    },
+    setPoseProbe: (action) => {
+      emit({
+        type: STAGE_LOCAL_EVENT_TYPE.SET_POSE_PROBE,
         payload: action,
         t: clock(),
       });

@@ -62,9 +62,13 @@ import type { AppearanceDocument } from "../../document.js";
 import {
   parseSetBlinkPayload,
   parseSetGarmentsPayload,
+  parseSetPoseProbePayload,
   parseSetRenderPayload,
+  type PoseProbeAngles,
+  type PoseProbeIssue,
   type SetBlinkPayload,
   type SetGarmentsPayload,
+  type SetPoseProbePayload,
   type SetRenderPayload,
 } from "../../events.js";
 import type { AvatarStageState } from "../../reducer.js";
@@ -109,7 +113,7 @@ import {
   attachGarment,
   compareArmatures,
   detachGarment,
-  findSkeleton,
+  findSkeletons,
   setGarmentVisible,
   walkNodes,
 } from "./garment.js";
@@ -143,6 +147,13 @@ import {
   type VrmViewport,
   type VrmViewportFactory,
 } from "./runtime.js";
+
+/**
+ * Longest delta (seconds) handed to `vrm.update` in one frame (0.13.0, 7-5).
+ * A stall, a hidden tab or a slow frame advances the spring bones by at most
+ * 50 ms; the motion rig still receives the frame's real delta.
+ */
+export const VRM_MAX_SPRING_STEP_SECONDS = 0.05;
 
 /** Error codes `VrmAdapter` raises. */
 export type VrmAdapterErrorCode =
@@ -249,8 +260,10 @@ export interface VrmAdapterDiagnostics {
   modelLoads: number;
   /** Structured manifest issues of the last load. */
   issues: VrmManifestIssue[];
-  /** Motion rig diagnostics (rest pose, active expression, blink). */
+  /** Motion rig diagnostics (rest pose, active expression, blink, pose probe). */
   motion: VrmMotionDiagnostics;
+  /** Applied pose probe in degrees (0.14.0; all 0 when unset). */
+  poseProbe: PoseProbeAngles;
   /** Current resolved render settings (0.7.0; built-in style follows the model since 0.12.1). */
   render: ResolvedRenderSettings;
   /**
@@ -502,6 +515,8 @@ export class VrmAdapter implements StageAdapter {
 
   private session: VrmSession | null = null;
   private viewport: VrmViewport | null = null;
+  /** Last stance applied to the session (0.13.0): a change resets the springs. */
+  private lastStance = "";
   private mounted = false;
   private destroyed = false;
   private status: VrmAdapterStatus = "idle";
@@ -570,12 +585,16 @@ export class VrmAdapter implements StageAdapter {
     this.bindViewport(viewport);
     this.pushRender();
     this.pushView(0);
+    // The model is shown again (0.13.0): its springs start from rest, not
+    // from wherever they were when the model was last hidden.
+    this.resetSpringBones();
     this.draw(0);
   }
 
   update(state: AvatarStageState, dtMs: number): void {
     if (this.destroyed) return;
     const dtSeconds = Math.max(0, dtMs) / 1000;
+    if (this.syncStance(state.stance)) this.resetSpringManager();
     const session = this.session;
     const vrm = session?.primary.vrm ?? null;
     const rig = session?.rig ?? null;
@@ -605,8 +624,13 @@ export class VrmAdapter implements StageAdapter {
       }
     }
     if (vrm && typeof vrm.update === "function") {
+      // The motion rig keeps the real delta above; the springs get at most
+      // 50 ms per frame so a stall cannot hand them a leap (0.13.0).
+      const springDtSeconds = Number.isFinite(dtSeconds)
+        ? Math.min(VRM_MAX_SPRING_STEP_SECONDS, dtSeconds)
+        : 0;
       try {
-        vrm.update(dtSeconds);
+        vrm.update(springDtSeconds);
       } catch (cause) {
         this.warn(`vrm: model update failed: ${errorMessage(cause)}`);
       }
@@ -677,6 +701,9 @@ export class VrmAdapter implements StageAdapter {
   transition(state: AvatarStageState, options: TransitionOptions): void {
     if (this.destroyed) return;
     this.lastCrossfadeMs = options.crossfadeMs;
+    // A stance change is a pose jump: reset the springs once, in the frame the
+    // new stance is applied (0.13.0). update() sees the same stance afterwards.
+    if (this.syncStance(state.stance)) this.resetSpringManager();
     const rig = this.session?.rig ?? null;
     if (!rig) return;
     rig.setSpeakingActive(state.speaking.active === true);
@@ -685,6 +712,35 @@ export class VrmAdapter implements StageAdapter {
       options.crossfadeMs,
       state.expression.intensity,
     );
+  }
+
+  /**
+   * Return the model's spring bones to their rest state (0.13.0, 7-5). A
+   * no-op when the model carries no spring bone manager or the seam has no
+   * `reset`; the explicit hook a teleport will call later.
+   */
+  resetSpringBones(): void {
+    if (this.destroyed) return;
+    this.resetSpringManager();
+  }
+
+  /** Record the applied stance; true when it changed since the last frame. */
+  private syncStance(stance: string | null): boolean {
+    const next = typeof stance === "string" ? stance : "";
+    if (next === this.lastStance) return false;
+    this.lastStance = next;
+    return true;
+  }
+
+  /** Call the spring manager's reset through the seam; no-op when absent. */
+  private resetSpringManager(): void {
+    const manager = this.session?.primary.vrm?.springBoneManager;
+    if (!manager || typeof manager.reset !== "function") return;
+    try {
+      manager.reset();
+    } catch (cause) {
+      this.warn(`vrm: spring reset failed: ${errorMessage(cause)}`);
+    }
   }
 
   /**
@@ -718,6 +774,33 @@ export class VrmAdapter implements StageAdapter {
     this.recomputeRender();
     this.pushRender();
     this.draw(0);
+  }
+
+  /**
+   * The pose probe (0.14.0, a test aid for the emulator run): additive head and
+   * hips rotations in degrees, smoothed by the motion rig. A new look creates
+   * a new session whose rig starts at zero. Invalid fields are dropped with a
+   * warning; the rest applies.
+   */
+  setPoseProbe(action: SetPoseProbePayload): void {
+    if (this.destroyed) return;
+    const issues: PoseProbeIssue[] = [];
+    const parsed = parseSetPoseProbePayload(action, issues);
+    if (!parsed) return;
+    for (const issue of issues) {
+      this.warn(`vrm: pose probe ${issue.path}: ${issue.message}`);
+    }
+    this.session?.rig?.setPoseProbe(parsed);
+  }
+
+  /** The applied pose probe in degrees (0.14.0; all 0 before a model loads). */
+  getPoseProbe(): PoseProbeAngles {
+    return this.session?.rig?.getPoseProbe() ?? {
+      headYaw: 0,
+      headPitch: 0,
+      headRoll: 0,
+      hipsYaw: 0,
+    };
   }
 
   /**
@@ -873,7 +956,9 @@ export class VrmAdapter implements StageAdapter {
         restPose: false,
         expression: "neutral",
         blink: false,
+        poseProbe: { headYaw: 0, headPitch: 0, headRoll: 0, hipsYaw: 0 },
       },
+      poseProbe: this.getPoseProbe(),
       render: {
         ...this.renderSettings,
         outline: { ...this.renderSettings.outline },
@@ -1208,6 +1293,7 @@ export class VrmAdapter implements StageAdapter {
       authoredVisibility,
       rig: null,
     });
+    this.lastStance = target.stance;
     this.evaluateBuiltInStyle([model]);
     this.setDocumentRender(target.renderRaw);
     return true;
@@ -1241,7 +1327,11 @@ export class VrmAdapter implements StageAdapter {
       return false;
     }
 
-    const bodySkeleton = findSkeleton(bodyModel.root);
+    // Every skeleton of the body (0.13.0): garment bones are shared by name
+    // across all of them, so a simulated bone on any body skeleton carries
+    // the garment that names it.
+    const bodySkeletons = findSkeletons(bodyModel.root);
+    const bodySkeleton = bodySkeletons.length > 0 ? bodySkeletons : null;
     const bodyArmature = body.armature ?? fitsBodyArmature(body.raw);
     const loadedGarments: VrmGarmentSession[] = [];
     // Every garment of the outfit is loaded and attached at mount — the on
@@ -1326,6 +1416,7 @@ export class VrmAdapter implements StageAdapter {
     };
     this.applyGarmentHides(session);
     this.replaceSession(session);
+    this.lastStance = target.stance;
     this.evaluateBuiltInStyle([
       bodyModel,
       ...loadedGarments.map((garment) => garment.model),

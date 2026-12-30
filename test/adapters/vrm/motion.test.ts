@@ -652,6 +652,7 @@ describe("VRM mouth wins and channel order", () => {
       restPose: false,
       expression: "neutral",
       blink: false,
+      poseProbe: { headYaw: 0, headPitch: 0, headRoll: 0, hipsYaw: 0 },
     });
     expect(rig.getMouthWeight()).toBe(0);
     expect(rig.getBlinkWeight()).toBe(0);

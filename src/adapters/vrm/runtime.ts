@@ -164,11 +164,26 @@ export interface VrmExpressionManagerLike {
   setValue?(name: string, weight: number): void;
 }
 
+/**
+ * Minimal three-vrm spring bone manager surface (0.13.0, 7-5). The adapter
+ * drives the springs through `vrm.update` and calls `reset()` on a pose jump
+ * (a stance change, a mount, the explicit reset call). `update` and
+ * `setInitState` are named so test fakes match the real manager; the adapter
+ * never calls them directly.
+ */
+export interface VrmSpringBoneManagerLike {
+  update?(deltaSeconds: number): void;
+  reset?(): void;
+  setInitState?(): void;
+}
+
 /** Minimal three-vrm `VRM` surface (the parts this adapter touches). */
 export interface VrmLike {
   scene?: VrmNodeLike;
   humanoid?: VrmHumanoidLike | null;
   expressionManager?: VrmExpressionManagerLike | null;
+  /** Present when the file carries `VRMC_springBone`; absent otherwise. */
+  springBoneManager?: VrmSpringBoneManagerLike | null;
   update?(deltaSeconds: number): void;
   dispose?(): void;
 }

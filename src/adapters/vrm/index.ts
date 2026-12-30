@@ -14,6 +14,7 @@ import { createVrmAdapter } from "./adapter.js";
 import { VRM_VARIANT } from "./manifest.js";
 
 export {
+  VRM_MAX_SPRING_STEP_SECONDS,
   VrmAdapter,
   VrmAdapterError,
   createVrmAdapter,
@@ -34,6 +35,7 @@ export {
   compareArmatures,
   detachGarment,
   findSkeleton,
+  findSkeletons,
   setGarmentVisible,
   walkNodes,
   type ArmatureComparison,
@@ -42,6 +44,7 @@ export {
   type VisibilityResult,
 } from "./garment.js";
 export {
+  POSE_PROBE_TIME_CONSTANT_MS,
   VRM_EMOTION_ALIASES,
   VRM_EMOTION_PRESETS,
   VRM_IDLE_MOTION,
@@ -129,6 +132,7 @@ export {
   type VrmNodeLike,
   type VrmRenderApplierOptions,
   type VrmSkeletonLike,
+  type VrmSpringBoneManagerLike,
   type VrmTextureSize,
   type VrmViewport,
   type VrmViewportFactory,

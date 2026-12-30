@@ -73,7 +73,7 @@ function makeHandModel() {
   const root = new THREE.Group();
   root.name = "HandMadeBody";
 
-  const clothPair = makeMToonPair("KK cf_m_top_d 9230", {
+  const clothPair = makeMToonPair("dress", {
     color: "#e0c0a0",
     shadeColor: "#ffffff",
     shift: -0.4,
@@ -86,7 +86,7 @@ function makeHandModel() {
   const cloth = new THREE.Mesh(clothGeometry, [clothPair.material, clothPair.outline]);
   cloth.name = "top";
 
-  const facePair = makeMToonPair("KK cf_m_face_00", {
+  const facePair = makeMToonPair("face", {
     color: "#f0d0b0",
     shift: -0.2,
     toony: 0.6,
@@ -94,7 +94,7 @@ function makeHandModel() {
   const face = new THREE.Mesh(new THREE.BoxGeometry(), [facePair.material, facePair.outline]);
   face.name = "Body_face";
 
-  const eyePair = makeMToonPair("KK cf_m_sirome_00", {
+  const eyePair = makeMToonPair("eye_white", {
     color: "#7090c0",
     shift: -0.5,
     toony: 0.8,
@@ -149,7 +149,7 @@ function applyStyle(settings: Parameters<typeof resolveRenderSettings>[0], root:
 describe("Anime style on a hand-made MToon model (0.9.0)", () => {
   it("without render keeps exactly the 0.8.0 Soft look", () => {
     const root = new THREE.Group();
-    const original = new THREE.MeshStandardMaterial({ name: "KK cf_m_top_d 9230" });
+    const original = new THREE.MeshStandardMaterial({ name: "dress" });
     const mesh = new THREE.Mesh(new THREE.BoxGeometry(), original);
     mesh.name = "top";
     root.add(mesh);
@@ -391,7 +391,7 @@ describe("Anime style on a hand-made MToon model (0.9.0)", () => {
     applier.dispose();
 
     // Toon also makes eyes always lit with no rim.
-    const original = new THREE.MeshStandardMaterial({ name: "KK cf_m_sirome_00" });
+    const original = new THREE.MeshStandardMaterial({ name: "eye_white" });
     original.color = new THREE.Color(0.4, 0.6, 0.8);
     const params = buildToonParameters(
       original,
@@ -412,7 +412,7 @@ describe("Anime style on a hand-made MToon model (0.9.0)", () => {
       const root = new THREE.Group();
       const mesh = new THREE.Mesh(
         new THREE.BoxGeometry(),
-        new THREE.MeshStandardMaterial({ name: "KK cf_m_top_d 9230" }),
+        new THREE.MeshStandardMaterial({ name: "dress" }),
       );
       mesh.name = "top";
       root.add(mesh);

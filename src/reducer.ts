@@ -19,12 +19,15 @@ import {
   STAGE_LOCAL_EVENT_TYPE,
   parseSetBlinkPayload,
   parseSetGarmentsPayload,
+  parseSetPoseProbePayload,
   parseSetRenderPayload,
   type AvatarStateSnapshot,
   type CharacterAppearanceSync,
   type CharacterExpressionPayload,
   type EffectiveSetEntry,
   type ExpressionSetPayload,
+  type PoseProbeAngles,
+  type PoseProbeIssue,
   type StageEvent,
   type UtterancePayload,
   type ViewChangePayload,
@@ -59,6 +62,7 @@ export type StageWarningCode =
   | "unknown_view"
   | "invalid_view"
   | "invalid_render"
+  | "invalid_pose_probe"
   | "unhandled_event";
 
 /** One warning. `count` is intentionally absent: dedupe keeps replay idempotent. */
@@ -158,6 +162,12 @@ export interface AvatarStageState {
    * model load). The host reads it as the avatar's own default style.
    */
   builtInStyle: RenderStyle | null;
+  /**
+   * Applied pose probe (0.14.0): the smoothed additive head/hips rotations in
+   * degrees reported by the adapter, all 0 when unset. A test aid for the
+   * emulator run; not persisted and not part of any manifest.
+   */
+  poseProbe: PoseProbeAngles;
 }
 
 /** State shape alias used by the spec (`{expression, stance, appearance, ...}`). */
@@ -193,6 +203,7 @@ export function createInitialState(options: InitialStateOptions = {}): AvatarSta
     vocabulary: options.vocabulary ?? null,
     view: initialViewState(),
     builtInStyle: null,
+    poseProbe: { headYaw: 0, headPitch: 0, headRoll: 0, hipsYaw: 0 },
   };
 }
 
@@ -663,6 +674,28 @@ export function reduce(state: AvatarStageState, event: StageEvent): AvatarStageS
         warnings = addWarning(
           warnings,
           "invalid_render",
+          `${issue.path}: ${issue.message}`,
+          at,
+        );
+      }
+      return { ...state, warnings, lastEventAt: at };
+    }
+
+    case STAGE_LOCAL_EVENT_TYPE.SET_POSE_PROBE: {
+      // The pose probe is a test aid: the reducer validates the action, drops
+      // non-number fields with an `invalid_pose_probe` warning (once per
+      // distinct field), and the stage hands the valid action to the adapter.
+      // The applied probe is mirrored from the adapter into `state.poseProbe`.
+      const issues: PoseProbeIssue[] = [];
+      const action = parseSetPoseProbePayload(event.payload, issues);
+      if (!action) {
+        return warn(state, "unhandled_event", "setPoseProbe without a valid payload", at);
+      }
+      let warnings = state.warnings;
+      for (const issue of issues) {
+        warnings = addWarning(
+          warnings,
+          "invalid_pose_probe",
           `${issue.path}: ${issue.message}`,
           at,
         );

@@ -582,6 +582,7 @@ describe("VrmAdapter — motion rig (phase 7-1)", () => {
       restPose: true,
       expression: "neutral",
       blink: true,
+      poseProbe: { headYaw: 0, headPitch: 0, headRoll: 0, hipsYaw: 0 },
     });
 
     const happy = withExpression("happy");
@@ -653,6 +654,7 @@ describe("VrmAdapter — motion rig (phase 7-1)", () => {
       restPose: false,
       expression: "neutral",
       blink: false,
+      poseProbe: { headYaw: 0, headPitch: 0, headRoll: 0, hipsYaw: 0 },
     });
   });
 
@@ -672,6 +674,7 @@ describe("VrmAdapter — motion rig (phase 7-1)", () => {
       restPose: false,
       expression: "neutral",
       blink: false,
+      poseProbe: { headYaw: 0, headPitch: 0, headRoll: 0, hipsYaw: 0 },
     });
     expect(() => {
       adapter.transition(withExpression("happy"), { crossfadeMs: 0, reason: "expression" });

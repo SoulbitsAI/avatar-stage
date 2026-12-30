@@ -117,9 +117,10 @@ function walkNodes(root: VrmNodeLike, visit: (node: VrmNodeLike) => void): void 
 }
 
 /**
- * Classify a morph name into the eyes or brows group (mouth weights are
- * authored in the explicit `mouth` group). Morph names the model uses here are
- * prefixed `Eye …` / `Eyebrow …`; other names fall back to the caller's group.
+ * Classify a morph name into the eyes or brows group. A shape used by a face
+ * block is named `eyes_…`, `brows_…` or `mouth_…`: the name gives the group,
+ * and the manifest's explicit `mouth` and `brows` keys are the first word on a
+ * group. Other names fall back to the caller's group.
  */
 export function classifyFaceMorph(
   name: string,

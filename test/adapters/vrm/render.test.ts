@@ -34,7 +34,7 @@ function renderRoot() {
   const root = new THREE.Group();
   root.name = "BodyRoot";
 
-  const clothMaterial = new THREE.MeshStandardMaterial({ name: "KK cf_m_top_d 9230" });
+  const clothMaterial = new THREE.MeshStandardMaterial({ name: "dress" });
   const map = texture();
   clothMaterial.map = map;
   const normalMap = texture();
@@ -44,14 +44,14 @@ function renderRoot() {
   clothMaterial.side = THREE.DoubleSide;
   const cloth = makeMesh(clothMaterial, "top");
 
-  const faceMaterial = new THREE.MeshStandardMaterial({ name: "KK cf_m_face_00" });
+  const faceMaterial = new THREE.MeshStandardMaterial({ name: "face" });
   const face = makeMesh(faceMaterial, "Body_face");
 
-  const eyeWhiteMaterial = new THREE.MeshStandardMaterial({ name: "KK cf_m_sirome_00" });
+  const eyeWhiteMaterial = new THREE.MeshStandardMaterial({ name: "eye_white" });
   const eyeWhite = makeMesh(eyeWhiteMaterial, "Body_eye");
 
   const lashMaterial = new THREE.MeshStandardMaterial({
-    name: "KK cf_m_eyeline_00_up",
+    name: "eye_line_upper",
     transparent: true,
     opacity: 0.65,
     depthWrite: false,
@@ -59,16 +59,16 @@ function renderRoot() {
   const lash = makeMesh(lashMaterial, "Body_lash");
 
   const alphaCutMaterial = new THREE.MeshStandardMaterial({
-    name: "KK cf_m_bot_Heteacher_d 9960",
+    name: "bottom",
     alphaTest: 0.5,
   });
   const alphaCut = makeMesh(alphaCutMaterial, "bottom_cut");
 
-  const hairMaterial = new THREE.MeshStandardMaterial({ name: "KK cf_m_hair_b_01_00 3510" });
+  const hairMaterial = new THREE.MeshStandardMaterial({ name: "hair_01" });
   const hairGeometry = new THREE.BoxGeometry();
   const skeleton = new THREE.Skeleton([new THREE.Bone()]);
   const skinnedHair = new THREE.SkinnedMesh(hairGeometry, hairMaterial);
-  skinnedHair.name = "Hair Outfit 00 MalfoyDraco";
+  skinnedHair.name = "hair";
   skinnedHair.skeleton = skeleton;
   skinnedHair.bindMatrix.makeTranslation(0, 1, 0);
   skinnedHair.bindMatrixInverse.copy(skinnedHair.bindMatrix).invert();
@@ -77,7 +77,7 @@ function renderRoot() {
   const garment = new THREE.Group();
   garment.name = "GarmentRoot";
   garment.visible = false;
-  const sockMaterial = new THREE.MeshStandardMaterial({ name: "KK cf_m_socks_... 10500" });
+  const sockMaterial = new THREE.MeshStandardMaterial({ name: "socks" });
   const sock = makeMesh(sockMaterial, "sock");
   garment.add(sock);
 
@@ -104,45 +104,56 @@ function renderRoot() {
   };
 }
 
-describe("VRM material kinds (Draconia names)", () => {
-  it("classifies the material and node names observed in the VRMs and garment GLBs", () => {
-    expect(classifyVrmMaterial("KK cf_m_face_00", "Body")).toBe("face");
-    expect(classifyVrmMaterial("KK cf_m_body", "body_cover_mune")).toBe("skin");
-    expect(classifyVrmMaterial("KK cf_m_hair_b_01_00 3510", "Hair Outfit 00 MalfoyDraco")).toBe(
-      "hair",
-    );
-    for (const name of [
-      "KK cf_m_mayuge_00",
-      "KK cf_m_noseline_00",
-      "KK cf_m_eyeline_down",
-      "KK cf_m_eyeline_00_up",
-      "KK cf_m_eyeline_kage",
-      "KK cf_m_sirome_00",
-      "KK cf_m_hitomi_00_cf_Ohitomi_L02",
-    ]) {
+describe("VRM material kinds (generic English names)", () => {
+  it("classifies each generic material word as its kind", () => {
+    expect(classifyVrmMaterial("face", "Body")).toBe("face");
+    expect(classifyVrmMaterial("face_light", "Body")).toBe("face");
+    expect(classifyVrmMaterial("skin", "Body")).toBe("skin");
+    expect(classifyVrmMaterial("hair", "Body")).toBe("hair");
+    expect(classifyVrmMaterial("hair_01", "Body")).toBe("hair");
+    for (const name of ["eye_white", "eyebrow", "eyelash", "nose_line"]) {
       expect(classifyVrmMaterial(name, "Body")).toBe("eyes");
     }
-    for (const name of [
-      "KK cf_m_top_d 9230",
-      "KK cf_m_top_deco02 9890",
-      "KK cf_m_top_inner02 9800",
-      "KK cf_m_bot_Heteacher_d 9960",
-      "KK cf_m_bra_11 10060",
-      "KK cf_m_shorts 10100",
-      "KK cf_m_socks 10500",
-      "KK cf_m_shoes 10600",
-      "KK acs_m_schandbag 5190",
-    ]) {
-      expect(classifyVrmMaterial(name, "garment")).toBe("cloth");
+    for (const word of ["eye", "brow", "lash", "nose"]) {
+      expect(classifyVrmMaterial(word, "Body")).toBe("eyes");
     }
-    expect(classifyVrmMaterial("KK cf_m_tooth", "Body")).toBe("other");
-    expect(classifyVrmMaterial("KK cf_m_tang", "Body")).toBe("other");
+    for (const word of [
+      "cloth",
+      "dress",
+      "shirt",
+      "jacket",
+      "skirt",
+      "bottom",
+      "bra",
+      "panties",
+      "shorts",
+      "socks",
+      "shoes",
+      "glove",
+      "bag",
+      "accessory",
+      "garment",
+      "outfit",
+    ]) {
+      expect(classifyVrmMaterial(word, "Body")).toBe("cloth");
+    }
+    for (const word of ["tooth", "teeth", "tongue", "mouth"]) {
+      expect(classifyVrmMaterial(word, "Body")).toBe("other");
+    }
+  });
+
+  it("gives a name matching nothing today's default kind", () => {
     expect(classifyVrmMaterial("mystery", "some_node")).toBe("other");
+    expect(classifyVrmMaterial("", "")).toBe("other");
+    expect(classifyVrmMaterial(undefined, undefined)).toBe("other");
   });
 
   it("uses node-name fallbacks when the material name is unknown", () => {
     expect(classifyVrmMaterial("mystery", "Hair_Front")).toBe("hair");
     expect(classifyVrmMaterial("mystery", "outfit_top_mesh")).toBe("cloth");
+    expect(classifyVrmMaterial("mystery", "garment")).toBe("cloth");
+    expect(classifyVrmMaterial("mystery", "body")).toBe("skin");
+    expect(classifyVrmMaterial("mystery", "body_cover_chest")).toBe("skin");
     expect(classifyVrmMaterial("mystery", "body_cover_top")).toBe("skin");
     expect(classifyVrmMaterial("mystery", "face_mesh")).toBe("face");
   });
@@ -173,7 +184,7 @@ describe("Toon material parameters (MToonMaterial)", () => {
     const map = texture();
     const normalMap = texture();
     const original = new THREE.MeshStandardMaterial({
-      name: "KK cf_m_top_d 9230",
+      name: "dress",
       map,
       normalMap,
       normalScale: new THREE.Vector2(2, 3),
@@ -186,7 +197,7 @@ describe("Toon material parameters (MToonMaterial)", () => {
     original.color = new THREE.Color(0.2, 0.4, 0.6);
     const settings = resolveRenderSettings({ style: "toon" });
     const params = buildToonParameters(original, "cloth", settings, THREE);
-    expect(params.name).toBe("KK cf_m_top_d 9230");
+    expect(params.name).toBe("dress");
     expect(params.map).toBe(map);
     expect(params.shadeMultiplyTexture).toBe(map);
     expect(params.normalMap).toBe(normalMap);
@@ -213,7 +224,7 @@ describe("Toon material parameters (MToonMaterial)", () => {
   });
 
   it("depth 0 is exactly no shadow; depth 1 is the full dark tinted shadow", () => {
-    const original = new THREE.MeshStandardMaterial({ name: "KK cf_m_top_d 9230" });
+    const original = new THREE.MeshStandardMaterial({ name: "dress" });
     original.color = new THREE.Color(1, 1, 1);
     const noShadow = buildToonParameters(
       original,
@@ -323,14 +334,14 @@ describe("cast-shadow flags, outline and alpha cut-outs (0.10.0)", () => {
     const root = new THREE.Group();
     const map = texture();
     const surface = new MToonMaterial({
-      name: "KK cf_m_hair_b_01_00 3510",
+      name: "hair_01",
       map,
       shadeMultiplyTexture: map,
       outlineWidthMode: "screenCoordinates",
       outlineWidthFactor: 0.002,
     });
     const outline = surface.clone() as unknown as MToonMaterial;
-    outline.name = "KK cf_m_hair_b_01_00 3510 (Outline)";
+    outline.name = "hair_01 (Outline)";
     (outline as unknown as { isOutline: boolean }).isOutline = true;
     outline.side = THREE.BackSide;
     const geometry = new THREE.BoxGeometry();
@@ -371,7 +382,7 @@ describe("cast-shadow flags, outline and alpha cut-outs (0.10.0)", () => {
     const root = new THREE.Group();
     const map = texture();
     const original = new THREE.MeshStandardMaterial({
-      name: "KK cf_m_hair_f_21_00 3730",
+      name: "hair_02",
       map,
       alphaTest: 0.5,
       transparent: false,
@@ -394,7 +405,7 @@ describe("cast-shadow flags, outline and alpha cut-outs (0.10.0)", () => {
     // Anime clones the file's MToon material with map + alphaTest kept.
     const animeRoot = new THREE.Group();
     const animeOriginal = new MToonMaterial({
-      name: "KK cf_m_hair_f_21_00 3730",
+      name: "hair_02",
       map,
       alphaTest: 0.5,
     });
@@ -462,7 +473,7 @@ describe("VrmRenderApplier", () => {
     // Original material is untouched.
     expect(scene.clothMaterial.map).toBe(scene.map);
     expect(scene.clothMaterial.normalMap).toBe(scene.normalMap);
-    expect(scene.clothMaterial.name).toBe("KK cf_m_top_d 9230");
+    expect(scene.clothMaterial.name).toBe("dress");
 
     const lashToon = scene.lash.material as unknown as MToonMaterial;
     expect(lashToon.isMToonMaterial).toBe(true);
@@ -606,7 +617,7 @@ describe("VrmRenderApplier", () => {
     const scene = renderRoot();
     const map = texture();
     const originalMToon = new MToonMaterial({
-      name: "KK cf_m_top_d 9230",
+      name: "dress",
       map,
       shadeColorFactor: new THREE.Color(0.2, 0.1, 0.1),
       shadingToonyFactor: 0.5,
@@ -658,7 +669,7 @@ describe("VrmRenderApplier", () => {
       height: 1200,
     });
     const nextRoot = new THREE.Group();
-    const nextMaterial = new THREE.MeshStandardMaterial({ name: "KK cf_m_bot_Heteacher_d 9960" });
+    const nextMaterial = new THREE.MeshStandardMaterial({ name: "bottom" });
     const nextMesh = makeMesh(nextMaterial, "bottom");
     nextRoot.add(nextMesh);
     applier.apply(nextRoot, resolveRenderSettings({ style: "toon" }), {
@@ -680,9 +691,9 @@ describe("Toon outline colour mode and density (0.9.0)", () => {
 
   it("defaults to model colour derived from each part's colour, not a single fixed colour", () => {
     const root = new THREE.Group();
-    const red = new THREE.MeshStandardMaterial({ name: "KK cf_m_top_d 9230" });
+    const red = new THREE.MeshStandardMaterial({ name: "dress" });
     red.color = new THREE.Color(0.8, 0.1, 0.1);
-    const blue = new THREE.MeshStandardMaterial({ name: "KK cf_m_bot_d 9230" });
+    const blue = new THREE.MeshStandardMaterial({ name: "bottom" });
     blue.color = new THREE.Color(0.1, 0.1, 0.8);
     const redMesh = makeMesh(red, "red_top");
     const blueMesh = makeMesh(blue, "blue_bottom");

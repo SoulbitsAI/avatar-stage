@@ -45,6 +45,11 @@
 
 import { BlinkScheduler, type BlinkSchedulerOptions } from "../../blink.js";
 import {
+  POSE_PROBE_LIMITS,
+  type PoseProbeAngles,
+  type SetPoseProbePayload,
+} from "../../events.js";
+import {
   VRM1_VISEME_PRESETS,
   envelopeStep,
   toVrm1Preset,
@@ -135,6 +140,20 @@ export interface VrmMotionDiagnostics {
   expression: string;
   /** The model has a `blink` expression and is being blinked. */
   blink: boolean;
+  /** Applied pose probe in degrees (0.14.0; all 0 when unset). */
+  poseProbe: PoseProbeAngles;
+}
+
+/** Pose-probe smoothing time constant in ms (0.14.0). */
+export const POSE_PROBE_TIME_CONSTANT_MS = 120;
+
+function zeroPoseProbe(): PoseProbeAngles {
+  return { headYaw: 0, headPitch: 0, headRoll: 0, hipsYaw: 0 };
+}
+
+function clampProbeAngle(value: number, limit: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.min(limit, Math.max(-limit, value));
 }
 
 /** The five VRM 1.0 emotion presets this channel may write. */
@@ -282,6 +301,8 @@ interface MotionTrack {
   node: VrmBoneNodeLike;
   rest: QuaternionLike;
   idles: IdleTrackEntry[];
+  /** Which pose-probe bone this track receives (0.14.0). */
+  probeBone: "head" | "hips" | null;
 }
 
 /**
@@ -337,6 +358,10 @@ export class VrmMotionRig {
   private expressionBlinkNone = false;
   private expressionClosedEyes = false;
 
+  /** Pose probe (0.14.0): target and smoothed applied angles in degrees. */
+  private poseProbeTarget: PoseProbeAngles = zeroPoseProbe();
+  private poseProbeApplied: PoseProbeAngles = zeroPoseProbe();
+
   constructor(vrm: VrmLike | null | undefined, options: VrmMotionOptions = {}) {
     const humanoid: VrmHumanoidLike | null = vrm?.humanoid ?? null;
     this.expressionManager = vrm?.expressionManager ?? null;
@@ -373,6 +398,7 @@ export class VrmMotionRig {
         node,
         rest: { x: 0, y: 0, z: 0, w: 1 },
         idles: [],
+        probeBone: bone === "head" || bone === "hips" ? bone : null,
       };
       tracks.set(bone, created);
       return created;
@@ -402,6 +428,10 @@ export class VrmMotionRig {
         });
       }
     }
+    // The pose probe targets the normalized head and hips even when the idle
+    // layer is off or the rest pose does not name them (0.14.0).
+    trackFor("head");
+    trackFor("hips");
     this.tracks = Array.from(tracks.values());
     this.hasRestPose = restBound;
 
@@ -506,7 +536,16 @@ export class VrmMotionRig {
     this.lastDtMs = dt;
     this.elapsedSeconds += dt / 1000;
 
-    // Pose: rest × idle (idle applied after rest), per bone.
+    // Pose probe smoothing (0.14.0): exponential approach with a 120 ms time
+    // constant, frame-rate independent on the rig's real delta.
+    const decay = Math.exp(-(dt / 1000) / (POSE_PROBE_TIME_CONSTANT_MS / 1000));
+    for (const key of ["headYaw", "headPitch", "headRoll", "hipsYaw"] as const) {
+      const target = this.poseProbeTarget[key];
+      const next = target + (this.poseProbeApplied[key] - target) * decay;
+      this.poseProbeApplied[key] = Math.abs(next - target) < 1e-4 ? target : next;
+    }
+
+    // Pose: rest × idle (idle applied after rest) × probe, per bone.
     const t = this.elapsedSeconds;
     for (const track of this.tracks) {
       const rest = track.rest;
@@ -532,7 +571,28 @@ export class VrmMotionRig {
         qz = nz;
         qw = nw;
       }
-      track.node.quaternion?.set?.(qx, qy, qz, qw);
+      let pose: QuaternionLike = { x: qx, y: qy, z: qz, w: qw };
+      if (track.probeBone === "head") {
+        // Yaw about Y, pitch about X, roll about Z (the idle axes).
+        pose = multiplyQuaternion(
+          pose,
+          axisAngleQuaternion("y", this.poseProbeApplied.headYaw * DEG_TO_RAD),
+        );
+        pose = multiplyQuaternion(
+          pose,
+          axisAngleQuaternion("x", this.poseProbeApplied.headPitch * DEG_TO_RAD),
+        );
+        pose = multiplyQuaternion(
+          pose,
+          axisAngleQuaternion("z", this.poseProbeApplied.headRoll * DEG_TO_RAD),
+        );
+      } else if (track.probeBone === "hips") {
+        pose = multiplyQuaternion(
+          pose,
+          axisAngleQuaternion("y", this.poseProbeApplied.hipsYaw * DEG_TO_RAD),
+        );
+      }
+      track.node.quaternion?.set?.(pose.x, pose.y, pose.z, pose.w);
     }
 
     // Emotion weights approach their targets within the crossfade budget.
@@ -603,6 +663,44 @@ export class VrmMotionRig {
   /** Alias for `setSpeakingActive`. */
   setSpeakingWindow(active: boolean): void {
     this.setSpeakingActive(active);
+  }
+
+  /**
+   * Set the pose probe target (0.14.0): additive head and hips rotations in
+   * degrees. Absent or `null` fields resolve to 0; values clamp to the head
+   * ±60° / hips ±45° limits; an empty action clears to zero at once. The
+   * applied angles approach the target in `update()` (120 ms time constant).
+   */
+  setPoseProbe(action: SetPoseProbePayload | null | undefined): void {
+    const record =
+      action && typeof action === "object" && !Array.isArray(action) ? action : null;
+    const keys = ["headYaw", "headPitch", "headRoll", "hipsYaw"] as const;
+    const hasField =
+      record !== null &&
+      keys.some(
+        (key) =>
+          Object.prototype.hasOwnProperty.call(record, key) && record[key] !== undefined,
+      );
+    if (!hasField) {
+      this.poseProbeTarget = zeroPoseProbe();
+      this.poseProbeApplied = zeroPoseProbe();
+      return;
+    }
+    const read = (key: (typeof keys)[number], limit: number): number => {
+      const value = record?.[key];
+      return typeof value === "number" ? clampProbeAngle(value, limit) : 0;
+    };
+    this.poseProbeTarget = {
+      headYaw: read("headYaw", POSE_PROBE_LIMITS.head),
+      headPitch: read("headPitch", POSE_PROBE_LIMITS.head),
+      headRoll: read("headRoll", POSE_PROBE_LIMITS.head),
+      hipsYaw: read("hipsYaw", POSE_PROBE_LIMITS.hips),
+    };
+  }
+
+  /** The applied pose probe in degrees (0.14.0; all 0 when unset). */
+  getPoseProbe(): PoseProbeAngles {
+    return { ...this.poseProbeApplied };
   }
 
   /**
@@ -825,6 +923,7 @@ export class VrmMotionRig {
       restPose: this.hasRestPose,
       expression: this.activeExpressionPreset ?? "neutral",
       blink: this.hasBlink,
+      poseProbe: { ...this.poseProbeApplied },
     };
   }
 

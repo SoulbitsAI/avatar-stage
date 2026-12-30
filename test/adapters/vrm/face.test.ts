@@ -47,6 +47,35 @@ describe("VrmFaceChannel", () => {
     expect(classifyFaceMorph("Unknown Shape", "brows")).toBe("brows");
   });
 
+  it("classifies the renamed eyes, brows and mouth vocabulary by its name", () => {
+    expect(classifyFaceMorph("brows_serious")).toBe("brows");
+    expect(classifyFaceMorph("brows_default")).toBe("brows");
+    expect(classifyFaceMorph("mouth_excited_broad_closed")).toBe("mouth");
+    expect(classifyFaceMorph("mouth_small_a")).toBe("mouth");
+    for (const name of ["eyes_happy", "eyes_closed", "eyes_happy_closed", "eyes_impatient"]) {
+      expect(classifyFaceMorph(name), name).toBe("eyes");
+      expect(classifyFaceMorph(name, "brows"), name).toBe("brows");
+    }
+    expect(classifyFaceMorph("tears_01")).toBe("eyes");
+    expect(classifyFaceMorph("expression_arousal_01")).toBe("eyes");
+  });
+
+  it("routes a grade's eyes and brows shapes to their own groups by name", () => {
+    const mesh = new FakeMorphMesh("Body", ["eyes_serious", "brows_serious"]);
+    const channel = face(mesh);
+    channel.setGradedExpression(
+      [grade(0.5, { morphs: { eyes_serious: 1, brows_serious: 0.4 } })],
+      { intensity: 0.5, crossfadeMs: 0, resetRule: true },
+    );
+    channel.apply();
+    expect(channel.getTargetWeight("eyes", "eyes_serious")).toBeCloseTo(1, 6);
+    expect(channel.getTargetWeight("brows", "brows_serious")).toBeCloseTo(0.4, 6);
+    expect(channel.getTargetWeight("brows", "eyes_serious")).toBe(0);
+    expect(channel.getTargetWeight("eyes", "brows_serious")).toBe(0);
+    expect(mesh.value("eyes_serious")).toBeCloseTo(1, 6);
+    expect(mesh.value("brows_serious")).toBeCloseTo(0.4, 6);
+  });
+
   it("finds morph targets on nested meshes and reports missing names once", () => {
     const root = new FakeNode("Root");
     const mesh = new FakeMorphMesh("Body", ["Eye Happy", "Eyebrow Smug", "Mouth Happy (Broad)"]);

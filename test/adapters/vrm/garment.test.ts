@@ -168,6 +168,41 @@ describe("attachGarment", () => {
     expect(bodyRoot.children).toContain(garmentRoot);
   });
 
+  it("finds the skeleton that owns a named bone across all body skeletons (0.13.0)", () => {
+    const bodyRoot = new FakeNode("BodyRoot");
+    const first = new FakeSkeleton(["Hips", "Spine"]);
+    const second = new FakeSkeleton(["Hair1", "Hair2"]);
+    bodyRoot.add(new FakeNode("Body", { skinned: true, skeleton: first }));
+    bodyRoot.add(new FakeNode("Hair", { skinned: true, skeleton: second }));
+    expect(findSkeleton(bodyRoot, "Hips")).toBe(first);
+    expect(findSkeleton(bodyRoot, "Hair1")).toBe(second);
+    expect(findSkeleton(bodyRoot, "Tail")).toBeNull();
+  });
+
+  it("binds garment bones to the right body skeleton when the body has two (0.13.0)", () => {
+    const bodyRoot = new FakeNode("BodyRoot");
+    const first = new FakeSkeleton(["Hips", "Spine"]);
+    const second = new FakeSkeleton(["Hair1", "Hair2"]);
+    bodyRoot.add(new FakeNode("Body", { skinned: true, skeleton: first }));
+    bodyRoot.add(new FakeNode("Hair", { skinned: true, skeleton: second }));
+
+    const garmentRoot = new FakeNode("GarmentRoot");
+    const garmentSkeleton = new FakeSkeleton(["Hips", "Hair1", "Tail"]);
+    const garmentMesh = new FakeNode("Top", { skinned: true, skeleton: garmentSkeleton });
+    garmentRoot.add(garmentMesh);
+    const ownTail = garmentSkeleton.bones[2]!;
+    const ownHair = garmentSkeleton.bones[1]!;
+
+    const result = attachGarment(bodyRoot, garmentRoot, [first, second]);
+    expect(result.rebound).toBe(1);
+    expect(result.missingBones).toBe(1);
+    expect(garmentSkeleton.bones[0]).toBe(first.bones[0]);
+    expect(garmentSkeleton.bones[1]).toBe(second.bones[0]);
+    expect(garmentSkeleton.bones[1]).not.toBe(ownHair);
+    expect(garmentSkeleton.bones[2]).toBe(ownTail);
+    expect(garmentMesh.bindCalls).toBe(1);
+  });
+
   it("detaches a garment root from the body root", () => {
     const bodyRoot = new FakeNode("BodyRoot");
     const garmentRoot = new FakeNode("GarmentRoot");

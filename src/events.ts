@@ -87,6 +87,8 @@ export const STAGE_LOCAL_EVENT_TYPE = {
   SET_BLINK: "setBlink",
   /** Host render settings: style, outline, shading, light and tone (0.7.0). */
   SET_RENDER: "setRender",
+  /** Host pose probe for the emulator run (0.14.0; test aid, not persisted). */
+  SET_POSE_PROBE: "setPoseProbe",
 } as const;
 
 export type StageLocalEventType =
@@ -501,6 +503,41 @@ export interface SetRenderEvent extends StageEventBase {
   payload: SetRenderPayload;
 }
 
+/** Pose-probe clamp limits in degrees (0.14.0). */
+export const POSE_PROBE_LIMITS = { head: 60, hips: 45 } as const;
+
+/**
+ * The host pose probe action (0.14.0, a test aid for the emulator run):
+ * additive rotations in degrees on the humanoid `head` and `hips` bones.
+ * Absent or `null` fields mean 0; head axes clamp to ±60°, `hipsYaw` to ±45°.
+ */
+export interface SetPoseProbePayload {
+  headYaw?: number | null;
+  headPitch?: number | null;
+  headRoll?: number | null;
+  hipsYaw?: number | null;
+}
+
+/** The four probe angles in degrees (applied or target). */
+export interface PoseProbeAngles {
+  headYaw: number;
+  headPitch: number;
+  headRoll: number;
+  hipsYaw: number;
+}
+
+/** One dropped pose-probe field. */
+export interface PoseProbeIssue {
+  path: string;
+  message: string;
+}
+
+/** `setPoseProbe` (host, stage-local): set the additive head/hips probe. */
+export interface SetPoseProbeEvent extends StageEventBase {
+  type: "setPoseProbe";
+  payload: SetPoseProbePayload;
+}
+
 /** Every event the stage reducer consumes or the stage emits toward the engine. */
 export type StageEvent =
   | AiExpressionUpdateEvent
@@ -519,7 +556,8 @@ export type StageEvent =
   | ViewChangeEvent
   | SetGarmentsEvent
   | SetBlinkEvent
-  | SetRenderEvent;
+  | SetRenderEvent
+  | SetPoseProbeEvent;
 
 export type StageEventType = StageEvent["type"];
 
@@ -546,6 +584,7 @@ export const STAGE_EVENT_TYPES: readonly StageEventType[] = [
   STAGE_LOCAL_EVENT_TYPE.SET_GARMENTS,
   STAGE_LOCAL_EVENT_TYPE.SET_BLINK,
   STAGE_LOCAL_EVENT_TYPE.SET_RENDER,
+  STAGE_LOCAL_EVENT_TYPE.SET_POSE_PROBE,
 ];
 
 /**
@@ -567,6 +606,47 @@ export function parseSetRenderPayload(
   const result = validateRenderSettings(record.render);
   if (issues) issues.push(...result.issues);
   return { render: result.settings };
+}
+
+/**
+ * Validate and normalize a `setPoseProbe` action payload (0.14.0). Returns
+ * `null` when the value is not an object; otherwise the valid provided fields
+ * only (absent fields mean 0 at the rig). `null` means 0; finite numbers are
+ * clamped to the head ±60 / hips ±45 limits; a non-number field is dropped
+ * and reported through `issues` (when given). An empty object stays empty:
+ * the rig treats it as an immediate zero.
+ */
+export function parseSetPoseProbePayload(
+  value: unknown,
+  issues?: PoseProbeIssue[],
+): SetPoseProbePayload | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const result: SetPoseProbePayload = {};
+  const fields: ReadonlyArray<{
+    key: keyof SetPoseProbePayload;
+    limit: number;
+  }> = [
+    { key: "headYaw", limit: POSE_PROBE_LIMITS.head },
+    { key: "headPitch", limit: POSE_PROBE_LIMITS.head },
+    { key: "headRoll", limit: POSE_PROBE_LIMITS.head },
+    { key: "hipsYaw", limit: POSE_PROBE_LIMITS.hips },
+  ];
+  for (const { key, limit } of fields) {
+    if (!Object.prototype.hasOwnProperty.call(record, key)) continue;
+    const raw = record[key];
+    if (raw === undefined) continue;
+    if (raw === null) {
+      result[key] = 0;
+      continue;
+    }
+    if (typeof raw !== "number" || !Number.isFinite(raw)) {
+      issues?.push({ path: key, message: "expected a number; dropped" });
+      continue;
+    }
+    result[key] = Math.min(limit, Math.max(-limit, raw));
+  }
+  return result;
 }
 
 /** Validate a `setBlink` action payload: `{ enabled: boolean }`, else `null`. */

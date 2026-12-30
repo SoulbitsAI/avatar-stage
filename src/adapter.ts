@@ -18,7 +18,13 @@
  */
 
 import type { AppearanceDocument } from "./document.js";
-import type { SetBlinkPayload, SetGarmentsPayload, SetRenderPayload } from "./events.js";
+import type {
+  PoseProbeAngles,
+  SetBlinkPayload,
+  SetGarmentsPayload,
+  SetPoseProbePayload,
+  SetRenderPayload,
+} from "./events.js";
 import type { AvatarStageState } from "./reducer.js";
 import type { RenderStyle } from "./render.js";
 import type { StageHostEvent } from "./texture.js";
@@ -215,6 +221,19 @@ export interface StageAdapter {
    * rendering settings (Rive, sheet) ignore it and never throw.
    */
   setRender?(action: SetRenderPayload): void;
+
+  /**
+   * The pose probe (0.14.0, a test aid for the emulator run): additive
+   * rotations in degrees on the humanoid head and hips, smoothed by the rig.
+   * Adapters without a 3D rig (Rive, sheet) ignore it and never throw.
+   */
+  setPoseProbe?(action: SetPoseProbePayload): void;
+
+  /**
+   * The applied pose probe in degrees, for the stage's `snapshot().poseProbe`
+   * (0.14.0). Adapters that ignore the probe omit it or report zeros.
+   */
+  getPoseProbe?(): PoseProbeAngles | null;
 
   /**
    * Effective built-in render style when render settings do not author
