@@ -365,6 +365,31 @@ describe("defaultVrmViewportFactory", () => {
     ).toBeNull();
   });
 
+  it("exposes the camera's world position for the gaze look-at (0.15.0)", async () => {
+    const { canvas } = fakeCanvas({ width: 640, height: 480 });
+    const viewport = defaultVrmViewportFactory(canvas as never);
+    expect(viewport).not.toBeNull();
+    expect(viewport!.getCameraWorldPosition?.()).toBeNull();
+
+    const root = { name: "ModelRoot" };
+    mocks.state.boxes.set(root, { min: [-0.6, 0, -0.2], max: [0.6, 1.6, 0.2] });
+    viewport!.render(root as never, 0);
+    await waitForRenderer();
+    viewport!.render(root as never, 16);
+    const camera = mocks.state.cameras[0]!;
+    const bodyPosition = camera.positionSetCalls.at(-1)!;
+    expect(viewport!.getCameraWorldPosition!()).toEqual(bodyPosition);
+
+    // Framing changes (a new view) move the accessor with the camera.
+    viewport!.setView!("face");
+    const facePosition = camera.positionSetCalls.at(-1)!;
+    expect(facePosition).not.toEqual(bodyPosition);
+    expect(viewport!.getCameraWorldPosition!()).toEqual(facePosition);
+
+    viewport!.dispose();
+    expect(viewport!.getCameraWorldPosition!()).toBeNull();
+  });
+
   it("returns null and detaches the created canvas when WebGL2 is unavailable", () => {
     const { canvas: created } = fakeCanvas({ context: null });
     const container = {

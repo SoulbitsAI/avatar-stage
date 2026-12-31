@@ -149,6 +149,8 @@ export interface VrmBoneNodeLike {
   position?: { x?: number; y?: number; z?: number };
   matrixWorld?: { elements?: ArrayLike<number> };
   getWorldPosition?(target: unknown): unknown;
+  /** World quaternion (0.15.0): used for the head-frame gaze direction. */
+  getWorldQuaternion?(target: unknown): unknown;
   updateWorldMatrix?(updateParents?: boolean, updateChildren?: boolean): void;
 }
 
@@ -177,11 +179,26 @@ export interface VrmSpringBoneManagerLike {
   setInitState?(): void;
 }
 
+/**
+ * Minimal three-vrm look-at surface (0.15.0): `yaw` and `pitch` in degrees,
+ * `autoUpdate` and `target` (both switched off so the rig owns the angles and
+ * the model's range maps still apply), plus the runtime's `update()`.
+ */
+export interface VrmLookAtLike {
+  yaw?: number;
+  pitch?: number;
+  autoUpdate?: boolean;
+  target?: unknown;
+  update?(deltaSeconds: number): void;
+}
+
 /** Minimal three-vrm `VRM` surface (the parts this adapter touches). */
 export interface VrmLike {
   scene?: VrmNodeLike;
   humanoid?: VrmHumanoidLike | null;
   expressionManager?: VrmExpressionManagerLike | null;
+  /** Present when the file declares a look-at (`bone` or `expression`). */
+  lookAt?: VrmLookAtLike | null;
   /** Present when the file carries `VRMC_springBone`; absent otherwise. */
   springBoneManager?: VrmSpringBoneManagerLike | null;
   update?(deltaSeconds: number): void;
@@ -306,6 +323,11 @@ export interface VrmViewport {
    * the Anime fallback are forwarded to it. Optional on host viewports.
    */
   onWarning?(handler: (message: string) => void): void;
+  /**
+   * The camera's world position (0.15.0), so the VRM rig can turn the eyes to
+   * the viewer in every view. Optional: host-provided viewports may omit it.
+   */
+  getCameraWorldPosition?(): readonly [number, number, number] | null;
   dispose(): void;
 }
 
@@ -1271,6 +1293,24 @@ export function defaultVrmViewportFactory(target: StageMountTarget): VrmViewport
     },
     onWarning(handler) {
       warningHandler = handler;
+    },
+    getCameraWorldPosition() {
+      if (disposed || !camera) return null;
+      const position = camera.position as
+        | { x?: number; y?: number; z?: number }
+        | undefined;
+      if (
+        !position ||
+        typeof position.x !== "number" ||
+        typeof position.y !== "number" ||
+        typeof position.z !== "number" ||
+        !Number.isFinite(position.x) ||
+        !Number.isFinite(position.y) ||
+        !Number.isFinite(position.z)
+      ) {
+        return null;
+      }
+      return [position.x, position.y, position.z];
     },
     dispose() {
       if (disposed) return;

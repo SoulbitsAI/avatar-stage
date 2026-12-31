@@ -71,7 +71,7 @@ import {
   type SetPoseProbePayload,
   type SetRenderPayload,
 } from "../../events.js";
-import type { AvatarStageState } from "../../reducer.js";
+import type { AvatarStageState, StageGazeState } from "../../reducer.js";
 import {
   RENDER_DEFAULTS,
   resolveRenderSettings,
@@ -121,13 +121,16 @@ import {
   VRM_VARIANT,
   fitsBodyArmature,
   parseVrmAppearance,
+  parseVrmBehaviour,
   vrmAppearanceRefusal,
+  type VrmBehaviourSpec,
   type VrmManifest,
   type VrmManifestIssue,
   type VrmModelSource,
 } from "./manifest.js";
 import {
   VrmMotionRig,
+  type VrmLifeDiagnostics,
   type VrmMotionDiagnostics,
   type VrmMotionOptions,
 } from "./motion.js";
@@ -373,11 +376,39 @@ function readVrmOptions(raw: Record<string, unknown> | undefined): VrmAdapterOpt
   if (motionRaw && typeof motionRaw === "object" && !Array.isArray(motionRaw)) {
     const source = motionRaw as Record<string, unknown>;
     const motion: VrmMotionOptions = {};
-    if (typeof source.idle === "boolean") motion.idle = source.idle;
+    if (
+      typeof source.idle === "boolean" ||
+      source.idle === "life" ||
+      source.idle === "sine" ||
+      source.idle === "none"
+    ) {
+      motion.idle = source.idle;
+    }
     if (typeof source.random === "function") motion.random = source.random as () => number;
-    if (motion.idle !== undefined || motion.random !== undefined) options.motion = motion;
+    if (typeof source.seed === "number" && Number.isFinite(source.seed)) motion.seed = source.seed;
+    if (
+      motion.idle !== undefined ||
+      motion.random !== undefined ||
+      motion.seed !== undefined
+    ) {
+      options.motion = motion;
+    }
   }
   return options;
+}
+
+/** Read the raw `behaviour` block from a look's manifest_json (root or authored manifest). */
+function readBehaviourRaw(source: unknown): unknown {
+  const root = maybeRecord(source);
+  if (!root) return undefined;
+  const authored = maybeRecord(root.manifest);
+  const layers = [root, authored];
+  for (const layer of layers) {
+    if (!layer) continue;
+    if (layer.behaviour !== undefined) return layer.behaviour;
+    if (layer.behavior !== undefined) return layer.behavior;
+  }
+  return undefined;
 }
 
 function parseRecord(value: unknown): Record<string, unknown> | null {
@@ -498,6 +529,7 @@ export class VrmAdapter implements StageAdapter {
   private readonly reportAdapterError: (error: unknown) => void;
   private readonly viewportFactory: VrmViewportFactory;
   private readonly motion: VrmMotionOptions;
+  private readonly now: () => number;
   /** The stage's transition budget (ms): the crossfade used when no transition was requested. */
   private readonly transitionMs: number;
   /** The last crossfade budget passed to `transition()` (initially the stage budget). */
@@ -548,6 +580,8 @@ export class VrmAdapter implements StageAdapter {
     this.reportAdapterError = options.onError ?? createOptions.reportError ?? (() => {});
     this.viewportFactory = options.createViewport ?? defaultVrmViewportFactory;
     this.motion = options.motion ?? {};
+    this.now =
+      typeof createOptions.now === "function" ? createOptions.now : () => Date.now();
     const budget = createOptions.transitionMs;
     this.transitionMs =
       typeof budget === "number" && Number.isFinite(budget) && budget >= 0 ? budget : 0;
@@ -617,8 +651,35 @@ export class VrmAdapter implements StageAdapter {
           this.warn(`vrm: expression update failed: ${errorMessage(cause)}`);
         }
       }
+      // The viewer's eyes in every view: the viewport exposes the camera's
+      // world position (0.15.0); the speaking return is timed by `until` when
+      // a duration exists.
+      let viewer: readonly [number, number, number] | null = null;
+      let viewerError: string | null = null;
       try {
-        rig.update(dtMs);
+        viewer = this.viewport?.getCameraWorldPosition?.() ?? null;
+      } catch (cause) {
+        viewer = null;
+        viewerError = errorMessage(cause);
+        this.warn(`vrm: camera world position failed: ${viewerError}`);
+      }
+      rig.setViewerPosition(viewer, viewerError);
+      let speakingUntil: number | null = null;
+      if (
+        state.speaking.active === true &&
+        typeof state.speaking.until === "number" &&
+        Number.isFinite(state.speaking.until)
+      ) {
+        const remainingSeconds = Math.max(0, (state.speaking.until - this.now()) / 1000);
+        speakingUntil = rig.getElapsedSeconds() + remainingSeconds;
+      }
+      try {
+        rig.update(dtMs, {
+          speaking: state.speaking.active === true,
+          listening: state.listening === true,
+          thinking: state.thinking === true,
+          speakingUntil,
+        });
       } catch (cause) {
         this.warn(`vrm: motion update failed: ${errorMessage(cause)}`);
       }
@@ -803,6 +864,23 @@ export class VrmAdapter implements StageAdapter {
     };
   }
 
+  /** The applied gaze (0.15.0), for the stage's snapshot. */
+  getGaze(): StageGazeState {
+    const report = this.session?.rig?.getGazeReport();
+    if (!report) return { kind: "none", yaw: 0, pitch: 0, headShare: 0 };
+    return {
+      kind: report.kind,
+      yaw: report.yaw,
+      pitch: report.pitch,
+      headShare: report.headShare,
+    };
+  }
+
+  /** The life layer's idle mode (0.15.0), for the stage's snapshot. */
+  getLife(): VrmLifeDiagnostics {
+    return this.session?.rig?.getLifeReport() ?? { idle: "none" };
+  }
+
   /**
    * The effective built-in style of the loaded model (0.12.1, D309): `"anime"`
    * when the appearance has at least one toon material, else `"pbr"`.
@@ -957,6 +1035,16 @@ export class VrmAdapter implements StageAdapter {
         expression: "neutral",
         blink: false,
         poseProbe: { headYaw: 0, headPitch: 0, headRoll: 0, hipsYaw: 0 },
+        gaze: {
+          kind: "none",
+          yaw: 0,
+          pitch: 0,
+          headShare: 0,
+          camera: "unavailable",
+          cameraError: null,
+        },
+        life: { idle: "none" },
+        state: { listening: false, thinking: false, speaking: false },
       },
       poseProbe: this.getPoseProbe(),
       render: {
@@ -1735,14 +1823,23 @@ export class VrmAdapter implements StageAdapter {
       manifest?.blink != null;
     if (vrm.humanoid == null && vrm.expressionManager == null && !hasFaceGrammar) return null;
     const maps = readChannelMaps(manifest?.raw);
+    const behaviourIssues: VrmManifestIssue[] = [];
+    const behaviourRaw = readBehaviourRaw(manifest?.raw);
+    const behaviour: VrmBehaviourSpec = parseVrmBehaviour(behaviourRaw, behaviourIssues);
+    for (const issue of behaviourIssues) {
+      this.issues = [...this.issues, issue];
+      this.log(`vrm: ${issue.severity} (${issue.code}): ${issue.message}`);
+    }
     const rig = new VrmMotionRig(vrm, {
       idle: this.motion.idle,
       random: this.motion.random,
+      seed: this.motion.seed,
       expressionMap: maps.expressionMap,
       visemeMap: maps.visemeMap,
       expressions: manifest?.expressions,
       visemes: manifest?.visemes,
       blink: manifest?.blink ?? null,
+      behaviour,
       root: model.root,
     });
     if (!this.blinkEnabled) rig.setBlinkEnabled(false);

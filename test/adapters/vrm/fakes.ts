@@ -215,6 +215,13 @@ export class FakeBoneNode implements VrmBoneNodeLike {
   /** Optional world position for framing tests (D295). */
   worldPosition?: [number, number, number];
   getWorldPosition?: (target: { x?: number; y?: number; z?: number }) => unknown;
+  /** Optional world quaternion for the head-frame gaze (0.15.0). */
+  getWorldQuaternion?: (target: {
+    x?: number;
+    y?: number;
+    z?: number;
+    w?: number;
+  }) => unknown;
 
   constructor(name: string, worldPosition?: [number, number, number]) {
     this.name = name;
@@ -391,6 +398,8 @@ export class FakeViewport implements VrmViewport {
   graphicsErrorHandler: ((error: unknown) => void) | null = null;
   /** When set, the next render throws this error once (out-of-memory fake). */
   failNextRender: Error | null = null;
+  /** Optional camera world position reported for the gaze look-at (0.15.0). */
+  cameraPosition: [number, number, number] | null = null;
   disposed = false;
 
   render(root: VrmNodeLike | null, dtSeconds: number, headBone?: VrmBoneNodeLike | null): void {
@@ -417,6 +426,10 @@ export class FakeViewport implements VrmViewport {
 
   triggerGraphicsMemoryError(error: unknown): void {
     this.graphicsErrorHandler?.(error);
+  }
+
+  getCameraWorldPosition(): readonly [number, number, number] | null {
+    return this.cameraPosition ? [...this.cameraPosition] : null;
   }
 
   dispose(): void {

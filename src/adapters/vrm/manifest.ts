@@ -160,6 +160,74 @@ export interface VrmBlinkSpec {
   duration: number | null;
 }
 
+/**
+ * The optional behaviour block of a look's `manifest_json` (0.15.0):
+ * `behaviour` with `gaze`, `life` and `states`. Every field is nullable; the
+ * rig applies its built-in defaults where a field is absent.
+ */
+export type VrmGazeMode = "life" | "user" | "none";
+
+export interface VrmBehaviourGazeSpec {
+  mode: VrmGazeMode | null;
+  headShare: number | null;
+  glanceEvery: [number, number] | null;
+  glanceHold: [number, number] | null;
+  saccadeEvery: [number, number] | null;
+  saccadeDegrees: { yaw: number; pitch: number } | null;
+}
+
+export interface VrmBehaviourBreathSpec {
+  enabled: boolean | null;
+  rate: [number, number] | null;
+  depth: number | null;
+}
+
+export interface VrmBehaviourListeningNodSpec {
+  enabled: boolean | null;
+  chance: number | null;
+  minGap: number | null;
+  double: number | null;
+}
+
+export interface VrmBehaviourBreathBeforeSpeakingSpec {
+  enabled: boolean | null;
+  chance: number | null;
+  minGap: number | null;
+}
+
+export interface VrmBehaviourBlinkSpec {
+  speakingEvery: [number, number] | null;
+  double: number | null;
+}
+
+export interface VrmBehaviourLifeSpec {
+  idle: "life" | "sine" | null;
+  breath: VrmBehaviourBreathSpec | null;
+  micro: number | null;
+  listeningNod: VrmBehaviourListeningNodSpec | null;
+  breathBeforeSpeaking: VrmBehaviourBreathBeforeSpeakingSpec | null;
+  blink: VrmBehaviourBlinkSpec | null;
+}
+
+export interface VrmStateBehaviourSpec {
+  /** Gaze word: user, down, away, none (thinking also accepts its own pose). */
+  gaze: string | null;
+  /** Factor multiplying the state's glance interval bounds. */
+  glance: number | null;
+  /** Factor multiplying the state's blink interval bounds. */
+  blink: number | null;
+}
+
+export interface VrmBehaviourSpec {
+  gaze: VrmBehaviourGazeSpec;
+  life: VrmBehaviourLifeSpec;
+  states: {
+    thinking: VrmStateBehaviourSpec;
+    listening: VrmStateBehaviourSpec;
+    speaking: VrmStateBehaviourSpec;
+  };
+}
+
 /** Structured issue codes (never thrown). */
 export type VrmManifestIssueCode =
   | "not_an_object"
@@ -172,6 +240,7 @@ export type VrmManifestIssueCode =
   | "malformed_expressions"
   | "malformed_visemes"
   | "malformed_blink"
+  | "malformed_behaviour"
   | "unknown_field"
   | "missing_morph";
 
@@ -997,6 +1066,369 @@ function parseBlink(raw: unknown, issues: VrmManifestIssue[]): VrmBlinkSpec | nu
   }
 
   return { morphs, interval, duration };
+}
+
+// ---------------------------------------------------------------------------
+// Behaviour block (0.15.0) — validated leniently, unknown fields warned once
+// ---------------------------------------------------------------------------
+
+function emptyBehaviour(): VrmBehaviourSpec {
+  return {
+    gaze: {
+      mode: null,
+      headShare: null,
+      glanceEvery: null,
+      glanceHold: null,
+      saccadeEvery: null,
+      saccadeDegrees: null,
+    },
+    life: {
+      idle: null,
+      breath: null,
+      micro: null,
+      listeningNod: null,
+      breathBeforeSpeaking: null,
+      blink: null,
+    },
+    states: {
+      thinking: { gaze: null, glance: null, blink: null },
+      listening: { gaze: null, glance: null, blink: null },
+      speaking: { gaze: null, glance: null, blink: null },
+    },
+  };
+}
+
+function behaviourRange(
+  value: unknown,
+  path: string,
+  issues: VrmManifestIssue[],
+  minimum = 0,
+): [number, number] | null {
+  if (value === undefined || value === null) return null;
+  if (
+    Array.isArray(value) &&
+    value.length === 2 &&
+    typeof value[0] === "number" &&
+    typeof value[1] === "number" &&
+    Number.isFinite(value[0]) &&
+    Number.isFinite(value[1]) &&
+    value[0] >= minimum &&
+    value[1] >= value[0]
+  ) {
+    return [value[0], value[1]];
+  }
+  noteIssue(
+    issues,
+    "malformed_behaviour",
+    path,
+    `${path} must be [min, max] with min <= max; ignored`,
+  );
+  return null;
+}
+
+function behaviourBoolean(
+  value: unknown,
+  path: string,
+  issues: VrmManifestIssue[],
+): boolean | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value === "boolean") return value;
+  noteIssue(issues, "malformed_behaviour", path, `${path} must be a boolean; ignored`);
+  return null;
+}
+
+function behaviourNumber(
+  value: unknown,
+  path: string,
+  issues: VrmManifestIssue[],
+  minimum: number,
+  maximum: number,
+): number | null {
+  if (value === undefined || value === null) return null;
+  if (
+    typeof value === "number" &&
+    Number.isFinite(value) &&
+    value >= minimum &&
+    value <= maximum
+  ) {
+    return value;
+  }
+  noteIssue(
+    issues,
+    "malformed_behaviour",
+    path,
+    `${path} must be a number in [${minimum}, ${maximum}]; ignored`,
+  );
+  return null;
+}
+
+function behaviourWord<T extends string>(
+  value: unknown,
+  allowed: readonly T[],
+  path: string,
+  issues: VrmManifestIssue[],
+): T | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value === "string" && (allowed as readonly string[]).includes(value)) {
+    return value as T;
+  }
+  noteIssue(
+    issues,
+    "malformed_behaviour",
+    path,
+    `${path} must be one of ${allowed.join(", ")}; ignored`,
+  );
+  return null;
+}
+
+function parseBehaviourGaze(
+  raw: unknown,
+  issues: VrmManifestIssue[],
+): VrmBehaviourGazeSpec {
+  const spec: VrmBehaviourGazeSpec = {
+    mode: null,
+    headShare: null,
+    glanceEvery: null,
+    glanceHold: null,
+    saccadeEvery: null,
+    saccadeDegrees: null,
+  };
+  if (raw === undefined || raw === null) return spec;
+  if (!isRecord(raw)) {
+    noteIssue(issues, "malformed_behaviour", "behaviour.gaze", "behaviour.gaze is not an object; ignored");
+    return spec;
+  }
+  noteUnknownFields(raw, ["mode", "headShare", "glance", "saccade"], "behaviour.gaze", issues);
+  spec.mode = behaviourWord(raw.mode, ["life", "user", "none"] as const, "behaviour.gaze.mode", issues);
+  spec.headShare = behaviourNumber(raw.headShare, "behaviour.gaze.headShare", issues, 0, 1);
+
+  if (raw.glance !== undefined && raw.glance !== null) {
+    if (!isRecord(raw.glance)) {
+      noteIssue(issues, "malformed_behaviour", "behaviour.gaze.glance", "behaviour.gaze.glance is not an object; ignored");
+    } else {
+      noteUnknownFields(raw.glance, ["every", "hold"], "behaviour.gaze.glance", issues);
+      spec.glanceEvery = behaviourRange(raw.glance.every, "behaviour.gaze.glance.every", issues, 0.01);
+      spec.glanceHold = behaviourRange(raw.glance.hold, "behaviour.gaze.glance.hold", issues, 0);
+    }
+  }
+  if (raw.saccade !== undefined && raw.saccade !== null) {
+    if (!isRecord(raw.saccade)) {
+      noteIssue(issues, "malformed_behaviour", "behaviour.gaze.saccade", "behaviour.gaze.saccade is not an object; ignored");
+    } else {
+      noteUnknownFields(raw.saccade, ["every", "degrees"], "behaviour.gaze.saccade", issues);
+      spec.saccadeEvery = behaviourRange(raw.saccade.every, "behaviour.gaze.saccade.every", issues, 0.01);
+      const degrees = raw.saccade.degrees;
+      if (degrees !== undefined && degrees !== null) {
+        if (typeof degrees === "number") {
+          const value = behaviourNumber(degrees, "behaviour.gaze.saccade.degrees", issues, 0, 90);
+          if (value !== null) spec.saccadeDegrees = { yaw: value, pitch: value };
+        } else if (isRecord(degrees)) {
+          noteUnknownFields(degrees, ["yaw", "pitch"], "behaviour.gaze.saccade.degrees", issues);
+          const yaw = behaviourNumber(degrees.yaw, "behaviour.gaze.saccade.degrees.yaw", issues, 0, 90);
+          const pitch = behaviourNumber(degrees.pitch, "behaviour.gaze.saccade.degrees.pitch", issues, 0, 90);
+          if (yaw !== null || pitch !== null) {
+            spec.saccadeDegrees = { yaw: yaw ?? 4.6, pitch: pitch ?? 2.9 };
+          }
+        } else {
+          noteIssue(
+            issues,
+            "malformed_behaviour",
+            "behaviour.gaze.saccade.degrees",
+            "behaviour.gaze.saccade.degrees must be a number or { yaw, pitch }; ignored",
+          );
+        }
+      }
+    }
+  }
+  return spec;
+}
+
+function parseBehaviourLife(
+  raw: unknown,
+  issues: VrmManifestIssue[],
+): VrmBehaviourLifeSpec {
+  const spec: VrmBehaviourLifeSpec = {
+    idle: null,
+    breath: null,
+    micro: null,
+    listeningNod: null,
+    breathBeforeSpeaking: null,
+    blink: null,
+  };
+  if (raw === undefined || raw === null) return spec;
+  if (!isRecord(raw)) {
+    noteIssue(issues, "malformed_behaviour", "behaviour.life", "behaviour.life is not an object; ignored");
+    return spec;
+  }
+  noteUnknownFields(
+    raw,
+    ["idle", "breath", "micro", "listeningNod", "breathBeforeSpeaking", "blink"],
+    "behaviour.life",
+    issues,
+  );
+  spec.idle = behaviourWord(raw.idle, ["life", "sine"] as const, "behaviour.life.idle", issues);
+
+  if (raw.breath !== undefined && raw.breath !== null) {
+    if (typeof raw.breath === "boolean") {
+      spec.breath = { enabled: raw.breath, rate: null, depth: null };
+    } else if (isRecord(raw.breath)) {
+      noteUnknownFields(raw.breath, ["enabled", "rate", "depth"], "behaviour.life.breath", issues);
+      spec.breath = {
+        enabled: behaviourBoolean(raw.breath.enabled, "behaviour.life.breath.enabled", issues),
+        rate: behaviourRange(raw.breath.rate, "behaviour.life.breath.rate", issues, 1),
+        depth: behaviourNumber(raw.breath.depth, "behaviour.life.breath.depth", issues, 0, 5),
+      };
+    } else {
+      noteIssue(issues, "malformed_behaviour", "behaviour.life.breath", "behaviour.life.breath is not an object; ignored");
+    }
+  }
+
+  if (raw.micro !== undefined && raw.micro !== null) {
+    if (typeof raw.micro === "boolean") {
+      spec.micro = raw.micro ? null : 0;
+    } else if (typeof raw.micro === "number") {
+      spec.micro = behaviourNumber(raw.micro, "behaviour.life.micro", issues, 0, 5);
+    } else if (isRecord(raw.micro)) {
+      noteUnknownFields(raw.micro, ["scale"], "behaviour.life.micro", issues);
+      spec.micro = behaviourNumber(raw.micro.scale, "behaviour.life.micro.scale", issues, 0, 5);
+    } else {
+      noteIssue(issues, "malformed_behaviour", "behaviour.life.micro", "behaviour.life.micro must be a number, boolean or object; ignored");
+    }
+  }
+
+  if (raw.listeningNod !== undefined && raw.listeningNod !== null) {
+    if (typeof raw.listeningNod === "boolean") {
+      spec.listeningNod = { enabled: raw.listeningNod, chance: null, minGap: null, double: null };
+    } else if (isRecord(raw.listeningNod)) {
+      noteUnknownFields(
+        raw.listeningNod,
+        ["enabled", "chance", "minGap", "double"],
+        "behaviour.life.listeningNod",
+        issues,
+      );
+      spec.listeningNod = {
+        enabled: behaviourBoolean(
+          raw.listeningNod.enabled,
+          "behaviour.life.listeningNod.enabled",
+          issues,
+        ),
+        chance: behaviourNumber(raw.listeningNod.chance, "behaviour.life.listeningNod.chance", issues, 0, 1),
+        minGap: behaviourNumber(raw.listeningNod.minGap, "behaviour.life.listeningNod.minGap", issues, 0, 3600),
+        double: behaviourNumber(raw.listeningNod.double, "behaviour.life.listeningNod.double", issues, 0, 1),
+      };
+    } else {
+      noteIssue(issues, "malformed_behaviour", "behaviour.life.listeningNod", "behaviour.life.listeningNod is not an object; ignored");
+    }
+  }
+
+  if (raw.breathBeforeSpeaking !== undefined && raw.breathBeforeSpeaking !== null) {
+    if (typeof raw.breathBeforeSpeaking === "boolean") {
+      spec.breathBeforeSpeaking = { enabled: raw.breathBeforeSpeaking, chance: null, minGap: null };
+    } else if (isRecord(raw.breathBeforeSpeaking)) {
+      noteUnknownFields(
+        raw.breathBeforeSpeaking,
+        ["enabled", "chance", "minGap"],
+        "behaviour.life.breathBeforeSpeaking",
+        issues,
+      );
+      spec.breathBeforeSpeaking = {
+        enabled: behaviourBoolean(
+          raw.breathBeforeSpeaking.enabled,
+          "behaviour.life.breathBeforeSpeaking.enabled",
+          issues,
+        ),
+        chance: behaviourNumber(
+          raw.breathBeforeSpeaking.chance,
+          "behaviour.life.breathBeforeSpeaking.chance",
+          issues,
+          0,
+          1,
+        ),
+        minGap: behaviourNumber(
+          raw.breathBeforeSpeaking.minGap,
+          "behaviour.life.breathBeforeSpeaking.minGap",
+          issues,
+          0,
+          3600,
+        ),
+      };
+    } else {
+      noteIssue(issues, "malformed_behaviour", "behaviour.life.breathBeforeSpeaking", "behaviour.life.breathBeforeSpeaking is not an object; ignored");
+    }
+  }
+
+  if (raw.blink !== undefined && raw.blink !== null) {
+    if (!isRecord(raw.blink)) {
+      noteIssue(issues, "malformed_behaviour", "behaviour.life.blink", "behaviour.life.blink is not an object; ignored");
+    } else {
+      noteUnknownFields(raw.blink, ["speakingEvery", "double"], "behaviour.life.blink", issues);
+      spec.blink = {
+        speakingEvery: behaviourRange(raw.blink.speakingEvery, "behaviour.life.blink.speakingEvery", issues, 0.05),
+        double: behaviourNumber(raw.blink.double, "behaviour.life.blink.double", issues, 0, 1),
+      };
+    }
+  }
+  return spec;
+}
+
+const GAZE_WORDS = ["user", "down", "away", "none", "thinking"] as const;
+
+function parseStateBehaviour(
+  raw: unknown,
+  path: string,
+  issues: VrmManifestIssue[],
+): VrmStateBehaviourSpec {
+  const spec: VrmStateBehaviourSpec = { gaze: null, glance: null, blink: null };
+  if (raw === undefined || raw === null) return spec;
+  if (!isRecord(raw)) {
+    noteIssue(issues, "malformed_behaviour", path, `${path} is not an object; ignored`);
+    return spec;
+  }
+  noteUnknownFields(raw, ["gaze", "glance", "blink"], path, issues);
+  spec.gaze = behaviourWord(raw.gaze, GAZE_WORDS, `${path}.gaze`, issues);
+  spec.glance = behaviourNumber(raw.glance, `${path}.glance`, issues, 0, 100);
+  spec.blink = behaviourNumber(raw.blink, `${path}.blink`, issues, 0, 100);
+  return spec;
+}
+
+/**
+ * Parse the optional `behaviour` block of a look's `manifest_json` leniently:
+ * wrong types become `malformed_behaviour` issues and are ignored; unknown
+ * fields are warned once; valid parts are kept. The adapter also accepts the
+ * US spelling `behavior` at the manifest root. Never throws.
+ */
+export function parseVrmBehaviour(
+  raw: unknown,
+  issues: VrmManifestIssue[] = [],
+): VrmBehaviourSpec {
+  const decoded = maybeJson(raw);
+  if (decoded === undefined || decoded === null) return emptyBehaviour();
+  if (!isRecord(decoded)) {
+    noteIssue(
+      issues,
+      "malformed_behaviour",
+      "behaviour",
+      "behaviour is not an object; ignored",
+    );
+    return emptyBehaviour();
+  }
+  noteUnknownFields(decoded, ["gaze", "life", "states"], "behaviour", issues);
+  const spec = emptyBehaviour();
+  spec.gaze = parseBehaviourGaze(decoded.gaze, issues);
+  spec.life = parseBehaviourLife(decoded.life, issues);
+  if (decoded.states !== undefined && decoded.states !== null) {
+    if (!isRecord(decoded.states)) {
+      noteIssue(issues, "malformed_behaviour", "behaviour.states", "behaviour.states is not an object; ignored");
+    } else {
+      noteUnknownFields(decoded.states, ["thinking", "listening", "speaking"], "behaviour.states", issues);
+      spec.states = {
+        thinking: parseStateBehaviour(decoded.states.thinking, "behaviour.states.thinking", issues),
+        listening: parseStateBehaviour(decoded.states.listening, "behaviour.states.listening", issues),
+        speaking: parseStateBehaviour(decoded.states.speaking, "behaviour.states.speaking", issues),
+      };
+    }
+  }
+  return spec;
 }
 
 function collectRender(

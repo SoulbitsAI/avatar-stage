@@ -68,6 +68,13 @@ interface AvatarStageState {
   };
   // 0.12.1 — the adapter's effective built-in render style (avatar's own default):
   builtInStyle: "pbr" | "toon" | "anime" | null; // null when the adapter reports none
+  // 0.15.0 — applied gaze and life layer, mirrored from the adapter:
+  gaze: {
+    kind: "user" | "glance" | "thinking" | "expression" | "none";
+    yaw: number; pitch: number;   // applied degrees relative to the user
+    headShare: number;            // share the neck and head follow (0..1)
+  };
+  life: { idle: "life" | "sine" | "none" };
 }
 ```
 
@@ -474,6 +481,147 @@ be required. Before the first publish the operator has to create/hold the
 wiring is pending.
 
 ## Version history
+
+- **0.15.0** — Gaze, head pose and the life layer (phase 7-4e): the eyes at the
+  viewer, natural non-repeating movement, occasional nods and a breath before
+  she speaks. The style stays Anime; no manifest is required for the defaults.
+
+  **Gaze** (`src/adapters/vrm/gaze.ts`, pure). Each frame returns a pose
+  relative to the user: yaw and pitch in degrees, a weight 0..1 and a kind
+  (`user`, `glance`, `thinking`, `expression`, `none`). At the user the eyes
+  hold the camera; glances away every 3–8 s for 0.4–1.2 s go 15–35° to a side
+  and 2–6° up or down; listening grows the first glance interval to 6–15 s;
+  speaking turns look away at the start of about seven turns in ten and
+  return at the end, with 2–6 s intervals and 0.5–2 s holds between. Saccades
+  every 0.9–3.2 s target ±4.6° yaw / ±2.9° pitch (four in ten to the centre),
+  scale by 0.35 while speaking, and jump over 25 ms plus 2.4 ms per degree;
+  microsaccades (0.5–1 s, 0.1–0.6°, any direction) and a ±0.25° fixation
+  jitter keep the eyes alive. Saccades pause while the expression has the eyes
+  closed. Thinking looks up and to her left (yaw −18°, pitch 14°) with slow
+  drift and returns to the user over 300 ms. Expressions map `sadness` to
+  `down` (`-12°` pitch), `anger` to `user`, and a descriptor `gaze` word
+  (`user`, `down`, `away`, `none`) wins. The head follows `headShare` (0.3 by
+  default) of the gaze's target pose only (the user, a glance, thinking, the
+  expression's word), eased over a 150 ms time constant so the eyes lead and
+  split two fifths on the neck and three fifths on the head; saccades,
+  microsaccades and fixation jitter move the eyes only and leave the head
+  still.
+
+  **Look-at and eyes.** The rig computes the direction from the posed head to
+  the camera through the new optional `VrmViewport.getCameraWorldPosition()`
+  accessor (the default viewport returns the camera's world position; the
+  adapter passes it in every view). Head and camera world transforms are read
+  from `matrixWorld` elements (position and normalized basis columns; the
+  rig never hands plain objects to Three's `Vector3`/`Quaternion` methods),
+  with a structural fallback for fakes. It drives `vrm.lookAt.yaw` and
+  `.pitch` in degrees before `vrm.update`, with `autoUpdate` off and `target`
+  null, so the model's range maps apply (`VrmLookAtLike` joins `VrmLike` in
+  `runtime.ts`). A model without look-at gets its normalized `leftEye` and
+  `rightEye` bones rotated directly, clamped to 30° yaw and 15° pitch; the
+  report carries the angles actually applied. A camera-direction read failure
+  is visible in diagnostics (`motion.gaze.camera`: `applied`, `unavailable`
+  or `error`, and `cameraError`), including a throwing camera accessor.
+
+  **Head pose per expression.** The built-in table (`VRM_EXPRESSION_HEAD_POSE`
+  — joy up 3° with a 3° tilt, trust 4° tilt, fear back 4°, surprise back 5°,
+  sadness down 6°, disgust 8° turned and 3° down, anger 4° down, anticipation
+  5° turned with the opposite tilt, neutral none) is scaled by the expression
+  intensity; a descriptor `expressions[key].head` block wins. The pose is
+  split two fifths on the neck and three fifths on the head. Changes ease over
+  250 ms; at the start of a speaking turn the head and the face change on the
+  same frame. Between turns a 0.5 s buffer holds against flickering keys and
+  the pose eases over 600 ms.
+
+  **Life layer** (`src/adapters/vrm/life.ts`, pure). Breathing cycles 12–20
+  times a minute, two fifths in and three fifths out, with slow wandering of
+  rate and depth (by a third) and a deeper 1.5× breath over 2 s every 20–60 s,
+  on the upper chest and shoulders. Seeded noise micro-movements move the
+  head, neck, upper chest, hips and arms with the document's amplitudes and
+  scales; a state profile scales them (idle 1, listening 0.5, thinking 0.6,
+  speaking 1.3), blended in over 1.6 s and out over 3 s. Idle head drift
+  retargets ±1–2.6° every 6–15 s with a critically damped spring (stiffness 6);
+  speech accents of 0.5–1.5° every 0.9–2.5 s use stiffness 15. Listening leans
+  the spine 2° and tilts the head 3°; the listening profile and pose hold for
+  2 s after the flag falls (restarted on any rise) so short voice-detector
+  pauses do not fade them out. A nod of 4° down and back over 0.6 s comes in
+  about a third of listening ends after a continuous 1.5 s or more, doubles in
+  a fifth, at most once in 8 s, near once a minute in a long unbroken listen,
+  and never while she speaks. A breath before speaking lifts the chest 1.5°
+  over 0.35 s and releases over 1.2 s in a third of the starts, at most once
+  in 20 s. The same seed gives the same motion; the seed comes from
+  `motion.random` at rig creation (`motion.seed` wins), with a fixed fallback
+  seed for reproducible renders and tests. The idle mode defaults to `"life"`;
+  `"sine"` is the exact 0.14.0 idle (same quaternions for a fixed time) and
+  `"none"`/`false` leaves the rest pose only.
+
+  **Behaviour block.** A look's `manifest_json` may carry a top-level
+  `behaviour` object (the US spelling `behavior` is accepted at the root; an
+  authored `manifest.behaviour` layer works too), read from raw and validated
+  leniently with structured issues: `gaze` (`mode`: life/user/none,
+  `headShare`, `glance.every`, `glance.hold`, `saccade.every`,
+  `saccade.degrees` as a number or `{yaw, pitch}`), `life` (`idle`: life/sine,
+  `breath` `{enabled, rate, depth}`, `micro`, `listeningNod`
+  `{enabled, chance, minGap, double}`, `breathBeforeSpeaking`
+  `{enabled, chance, minGap}`, `blink` `{speakingEvery, double}`) and
+  `states` (`thinking`, `listening`, `speaking`: a `gaze` word, a `glance`
+  factor and a `blink` factor). Unknown fields become `unknown_field` warnings
+  (one per field) and wrong types `malformed_behaviour` warnings; valid parts
+  are kept and the block never throws.
+
+  **Reports.** `snapshot().gaze` gains the kind, applied yaw/pitch and head
+  share; `snapshot().life` the idle mode; the wire projection carries `gaze`;
+  `getDiagnostics().motion` gains `gaze` (including the camera read state
+  `camera` and `cameraError`), `life` and `state` (`listening`, `thinking`,
+  `speaking` as the rig sees them).
+
+  **Blink modulation.** Speaking couples blinks to speech at 1.4–3.2 s with a
+  double blink in a fifth; thinking slows them ×1.5; listening leaves the
+  schedule unchanged; the behaviour block sets the intervals, the double
+  probability and the state factors. The shared `BlinkScheduler` gained
+  `setSchedule`, `getIntervalMs` and a double-blink option; its defaults are
+  unchanged.
+
+  **Composition order.** Each frame: rest pose, idle (sine or life),
+  expression head pose, the gaze's share (neck and head, two fifths / three
+  fifths), nod and breath, the pose probe; then the eyes through the look-at
+  or eye bones; then the face, blink and expression weights and, in the
+  adapter, `vrm.update`. Nothing resets the springs.
+
+  **Implementation.** New `src/adapters/vrm/gaze.ts` and `life.ts`;
+  `motion.ts` (head pose table, gaze/life application, look-at/eye fallback,
+  blink modulation, composition and diagnostics), `manifest.ts` (behaviour
+  grammar), `adapter.ts` (block read, camera/speaking-until plumbing, reports),
+  `runtime.ts` (`VrmLookAtLike`, world-quaternion seam, camera accessor),
+  `blink.ts` (dynamic schedule), `reducer.ts`, `adapter.ts`, `stage.ts`,
+  `bridge.ts` and `index.ts` (reports and wire). No render-contract change;
+  `package.json` and its lock at `0.15.0`.
+
+  **Tests.** 890 tests in 53 files passing (the 821 existing stay green; 69 new
+  across `gaze.test.ts`, `life.test.ts`, `behaviour.test.ts`,
+  `gaze-life-rig.test.ts`, `gaze-life-adapter.test.ts` and the default
+  viewport camera-accessor test). **Verification.** `npm.cmd run typecheck`
+  clean; `npm.cmd test` clean; `npm.cmd run build` clean; work uncommitted.
+
+  **Deviations.** The life/gaze seed falls back to a fixed constant when no
+  `motion.random` is injected (tests and renders stay reproducible; an
+  injected `random` still seeds from it and `motion.seed` wins); the
+  between-turn emotion ease is a 600 ms exponential time constant while the
+  same-turn start uses a 250 ms time constant; `headShare` shares the gaze
+  module's target pose (the user, a glance, thinking, the expression's word;
+  not the camera direction, saccades, microsaccades or fixation jitter) with
+  the neck and head, eased over a 150 ms time constant; the listening profile
+  and lean/tilt hold for 2 s after the listening flag falls and a rise
+  restarts the hold; diagnostics `motion.gaze` adds `camera` and `cameraError`
+  for the camera-direction read; with no speaking duration
+  (`speaking.until`) the speaking turn's gaze holds its promised return 1.5 s
+  past the falling edge; the thinking head tilt is 2.5°; the behaviour block adds
+  `life.blink` (`speakingEvery` in seconds, `double`) and `blink` factors
+  under `states` for the modulation defaults; a descriptor's `head` block is
+  scaled by the expression intensity like the built-in table; the exact
+  0.14.0 `idle: "sine"` quaternions require the gaze share to be off
+  (`behaviour.gaze.mode: "none"`), since gaze is on by default; the fallback
+  eye report returns the clamped applied angles while the look-at path
+  reports the written angles for the model's own range maps to clamp.
 
 - **0.14.0** — The pose probe: a test aid for the emulator motion run
   (phase 7-5, 7-4's "gaze and head" first stone).

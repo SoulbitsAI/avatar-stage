@@ -53,6 +53,11 @@ export interface BlinkSchedulerOptions {
    * the shared 80:70:170 proportions. Omitted: `BLINK_DURATION_MS` (320 ms).
    */
   durationMs?: number;
+  /**
+   * Optional double-blink probability (0.15.0), in 0..1. Omitted: the shared
+   * 0.12. The VRM rig sets it per state (0.2 while speaking).
+   */
+  doubleProbability?: number;
 }
 
 /** Per-step state facts for the stage/adapters. */
@@ -90,8 +95,9 @@ export class BlinkScheduler {
 
   private readonly firstMinMs: number;
   private readonly firstMaxMs: number;
-  private readonly intervalMinMs: number;
-  private readonly intervalMaxMs: number;
+  private intervalMinMs: number;
+  private intervalMaxMs: number;
+  private doubleProbability: number;
   private readonly durationMs: number;
   private readonly closeMs: number;
   private readonly holdMs: number;
@@ -125,6 +131,12 @@ export class BlinkScheduler {
     this.intervalMaxMs = hasInterval ? interval[1] : BLINK_INTERVAL_MAX_MS;
     this.firstMinMs = hasInterval ? interval[0] : BLINK_FIRST_MIN_MS;
     this.firstMaxMs = hasInterval ? interval[1] : BLINK_FIRST_MAX_MS;
+    const doubleProbability = options.doubleProbability;
+    this.doubleProbability =
+      typeof doubleProbability === "number" &&
+      Number.isFinite(doubleProbability)
+        ? Math.min(1, Math.max(0, doubleProbability))
+        : BLINK_DOUBLE_PROBABILITY;
 
     const duration =
       typeof options.durationMs === "number" &&
@@ -175,7 +187,7 @@ export class BlinkScheduler {
       if (this.secondOfDouble) {
         this.secondOfDouble = false;
         this.nextBlinkAtMs = startAt + this.sampleInterval();
-      } else if (this.random01() < BLINK_DOUBLE_PROBABILITY) {
+      } else if (this.random01() < this.doubleProbability) {
         this.secondOfDouble = true;
         this.nextBlinkAtMs = startAt + this.sampleDoubleGap();
       } else {
@@ -202,6 +214,50 @@ export class BlinkScheduler {
     } else {
       this.nextBlinkAtMs = null;
     }
+  }
+
+  /**
+   * Change the regular interval bounds and double-blink probability (0.15.0).
+   * A state change reschedules the next regular blink from now; a pending
+   * second blink of a double blink keeps its short gap. Returns whether the
+   * schedule changed.
+   */
+  setSchedule(
+    minMs: number,
+    maxMs: number,
+    doubleProbability?: number,
+  ): boolean {
+    const valid =
+      typeof minMs === "number" &&
+      typeof maxMs === "number" &&
+      Number.isFinite(minMs) &&
+      Number.isFinite(maxMs) &&
+      minMs >= 0 &&
+      maxMs >= minMs;
+    if (!valid) return false;
+    const probability =
+      typeof doubleProbability === "number" && Number.isFinite(doubleProbability)
+        ? Math.min(1, Math.max(0, doubleProbability))
+        : this.doubleProbability;
+    if (
+      this.intervalMinMs === minMs &&
+      this.intervalMaxMs === maxMs &&
+      this.doubleProbability === probability
+    ) {
+      return false;
+    }
+    this.intervalMinMs = minMs;
+    this.intervalMaxMs = maxMs;
+    this.doubleProbability = probability;
+    if (this.enabled && !this.secondOfDouble) {
+      this.nextBlinkAtMs = this.nowMs + this.sampleInterval();
+    }
+    return true;
+  }
+
+  /** Current regular interval bounds in ms (for diagnostics/tests). */
+  getIntervalMs(): [number, number] {
+    return [this.intervalMinMs, this.intervalMaxMs];
   }
 
   /** Is the scheduler enabled? */

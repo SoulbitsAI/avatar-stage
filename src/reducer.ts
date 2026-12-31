@@ -127,6 +127,31 @@ export interface StageAppearanceState {
   reason: string | null;
 }
 
+/** The kind of gaze target the rig is following (0.15.0). */
+export type GazeTargetKind = "user" | "glance" | "thinking" | "expression" | "none";
+
+/**
+ * The applied gaze, reported by the adapter (0.15.0): the target kind, the
+ * gaze angle relative to the user in degrees (yaw, pitch), and the share of it
+ * the head follows.
+ */
+export interface StageGazeState {
+  kind: GazeTargetKind;
+  /** Degrees relative to the user (positive yaw is her right, positive pitch up). */
+  yaw: number;
+  pitch: number;
+  /** Share of the gaze pose the neck and head follow (0..1). */
+  headShare: number;
+}
+
+/** The idle mode the adapter is running (0.15.0): the life layer, the 0.14.0 sines, or none. */
+export type LifeIdleMode = "life" | "sine" | "none";
+
+/** The life-layer report the stage mirrors into the snapshot (0.15.0). */
+export interface StageLifeState {
+  idle: LifeIdleMode;
+}
+
 /** Effective vocabulary learned from `EXPRESSION_SET` / the snapshot ref. */
 export interface StageVocabulary {
   set: string;
@@ -168,6 +193,13 @@ export interface AvatarStageState {
    * emulator run; not persisted and not part of any manifest.
    */
   poseProbe: PoseProbeAngles;
+  /**
+   * Applied gaze (0.15.0): the target kind, the applied yaw/pitch relative to
+   * the user in degrees and the head share, mirrored from the adapter.
+   */
+  gaze: StageGazeState;
+  /** Life layer report (0.15.0): the idle mode the adapter runs. */
+  life: StageLifeState;
 }
 
 /** State shape alias used by the spec (`{expression, stance, appearance, ...}`). */
@@ -204,6 +236,8 @@ export function createInitialState(options: InitialStateOptions = {}): AvatarSta
     view: initialViewState(),
     builtInStyle: null,
     poseProbe: { headYaw: 0, headPitch: 0, headRoll: 0, hipsYaw: 0 },
+    gaze: { kind: "none", yaw: 0, pitch: 0, headShare: 0 },
+    life: { idle: "none" },
   };
 }
 

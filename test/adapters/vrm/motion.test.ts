@@ -22,11 +22,13 @@ import {
   VRM1_STANDARD_EXPRESSIONS,
   fakeMotionVrm,
 } from "./fakes.js";
-import type {
-  VrmBlinkSpec,
-  VrmExpressionSpec,
-  VrmGradeSpec,
-  VrmVisemeSpec,
+import {
+  parseVrmBehaviour,
+  type VrmBehaviourSpec,
+  type VrmBlinkSpec,
+  type VrmExpressionSpec,
+  type VrmGradeSpec,
+  type VrmVisemeSpec,
 } from "../../../src/adapters/vrm/manifest.js";
 
 const REST_BONES = [...new Set(VRM_REST_POSE.map((entry) => entry.bone))];
@@ -79,7 +81,7 @@ function angleBetweenDeg(a: Quat, b: Quat): number {
 function motionRig(options: {
   bones?: string[];
   expressions?: string[];
-  idle?: boolean;
+  idle?: boolean | "life" | "sine" | "none";
   random?: () => number;
   expressionMap?: Record<string, string>;
   visemeMap?: Record<string, string>;
@@ -87,6 +89,7 @@ function motionRig(options: {
   visemeGrammar?: Map<string, VrmVisemeSpec>;
   blink?: VrmBlinkSpec | null;
   root?: FakeNode | null;
+  behaviour?: VrmBehaviourSpec | null;
 } = {}) {
   const humanoid = new FakeHumanoid(options.bones ?? []);
   const manager = new FakeExpressionManager(options.expressions ?? []);
@@ -98,6 +101,7 @@ function motionRig(options: {
     expressions: options.grammar,
     visemes: options.visemeGrammar,
     blink: options.blink,
+    behaviour: options.behaviour,
     root: options.root,
   });
   return { rig, humanoid, manager };
@@ -218,7 +222,11 @@ describe("VRM idle motion layer", () => {
   });
 
   it("keeps each bone's oscillation within the table amplitudes", () => {
-    const { rig, humanoid } = motionRig({ bones: [...REST_BONES, ...IDLE_BONES] });
+    const { rig, humanoid } = motionRig({
+      bones: [...REST_BONES, ...IDLE_BONES],
+      idle: "sine",
+      behaviour: parseVrmBehaviour({ gaze: { mode: "none" } }),
+    });
     const rest = new Map<string, Quat>();
     rig.update(0);
     for (const bone of [...REST_BONES, ...IDLE_BONES]) {
@@ -278,13 +286,14 @@ describe("VRM idle motion layer", () => {
 describe("VRM blink", () => {
   it("schedules the first blink 1.5 to 4 s out, reaches 1, and returns to 0", () => {
     let call = 0;
-    // First delay 0 -> 1500 ms; no double blink; interval 0.5.
+    // First delay 0 -> 1500 ms; no double blink; interval 0.5. The rig draws
+    // one more value at creation to seed the life/gaze layers (0.15.0).
     const random = vi.fn(() => (call++ === 0 ? 0 : 0.5));
     const { rig, manager } = motionRig({
       expressions: VRM1_STANDARD_EXPRESSIONS,
       random,
     });
-    expect(random).toHaveBeenCalledTimes(1);
+    expect(random).toHaveBeenCalledTimes(2);
     expect(rig.getDiagnostics().blink).toBe(true);
 
     let firstPositiveAt: number | null = null;
@@ -355,7 +364,9 @@ describe("VRM blink", () => {
       expressions: ["happy", "aa"],
       random,
     });
-    expect(random).not.toHaveBeenCalled();
+    // The random source is still drawn once at creation to seed the life/gaze
+    // layers (0.15.0); no blink scheduler is created and no blink is written.
+    expect(rig.getBlinkWeight()).toBe(0);
     for (let step = 0; step < 100; step += 1) rig.update(100);
     expect(manager.writesFor("blink")).toEqual([]);
     expect(rig.getDiagnostics().blink).toBe(false);
@@ -648,11 +659,13 @@ describe("VRM mouth wins and channel order", () => {
       rig.setSpeaking("aa", 1);
       rig.setSpeaking(null, 0);
     }).not.toThrow();
-    expect(rig.getDiagnostics()).toEqual({
+    expect(rig.getDiagnostics()).toMatchObject({
       restPose: false,
       expression: "neutral",
       blink: false,
       poseProbe: { headYaw: 0, headPitch: 0, headRoll: 0, hipsYaw: 0 },
+      life: { idle: "life" },
+      state: { listening: false, thinking: false, speaking: true },
     });
     expect(rig.getMouthWeight()).toBe(0);
     expect(rig.getBlinkWeight()).toBe(0);
@@ -1163,10 +1176,11 @@ describe("VRM composed expressions and face channel (0.11.0, 7-4a)", () => {
       expressions: [],
       grammar,
       blink: { morphs: { "Eye Closed": 1 }, interval: null, duration: null },
-      random: sequence([0, 0, 1, 0.5]),
+      random: sequence([0, 0, 0, 1, 0.5]),
       root,
     });
-    // Constructor consumed random 0 -> first delay 1500 ms. Closing at t=0
+    // Constructor consumed random 0 -> first delay 1500 ms, then one draw for
+    // the life/gaze seed (0.15.0). Closing at t=0
     // suspends the scheduler; the 0.5 s budget spends while closed and the
     // eyes open again, rescheduling with fresh first delay random 0 -> 1500 ms
     // (a regular interval would be 2500 ms).
@@ -1275,7 +1289,7 @@ describe("VRM composed expressions and face channel (0.11.0, 7-4a)", () => {
       expressions: [...emotionNames, "blink"],
       grammar,
       blink: { morphs: { "Eye Closed": 1 }, interval: null, duration: null },
-      random: sequence([0, 0, 1, 0.5]),
+      random: sequence([0, 0, 0, 1, 0.5]),
       root,
     });
     rig.setExpression("calm", 0, 1);

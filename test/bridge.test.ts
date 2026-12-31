@@ -433,6 +433,7 @@ describe("toWireState", () => {
         "expression_key",
         "expression_set",
         "expression_source",
+        "gaze",
         "last_event_at",
         "listening",
         "speaking",

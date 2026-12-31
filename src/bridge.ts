@@ -76,6 +76,16 @@ export interface WireStageState {
   };
   listening: boolean;
   thinking: boolean;
+  /**
+   * Applied gaze (0.15.0, additive): the target kind, the applied yaw/pitch
+   * relative to the user in degrees, and the share the head follows.
+   */
+  gaze: {
+    kind: "user" | "glance" | "thinking" | "expression" | "none";
+    yaw: number;
+    pitch: number;
+    headShare: number;
+  };
   last_event_at: number | null;
   warnings: number;
   /** View projection (0.2.0, additive): eased current + target + override. */
@@ -208,6 +218,12 @@ export function toWireState(state: AvatarStageState): WireStageState {
     },
     listening: state.listening,
     thinking: state.thinking,
+    gaze: {
+      kind: state.gaze.kind,
+      yaw: state.gaze.yaw,
+      pitch: state.gaze.pitch,
+      headShare: state.gaze.headShare,
+    },
     last_event_at: state.lastEventAt,
     warnings: state.warnings.length,
     view: {

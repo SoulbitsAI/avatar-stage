@@ -43,7 +43,13 @@
  * only its mouth group's raw weights by `1 - mouthWeight`; eyes and brows stay.
  */
 
-import { BlinkScheduler, type BlinkSchedulerOptions } from "../../blink.js";
+import {
+  BLINK_DOUBLE_PROBABILITY,
+  BLINK_INTERVAL_MAX_MS,
+  BLINK_INTERVAL_MIN_MS,
+  BlinkScheduler,
+  type BlinkSchedulerOptions,
+} from "../../blink.js";
 import {
   POSE_PROBE_LIMITS,
   type PoseProbeAngles,
@@ -62,7 +68,23 @@ import {
   classifyFaceMorph,
   type VrmFaceGroupWeights,
 } from "./face.js";
+import {
+  GAZE_DEFAULTS,
+  VrmGaze,
+  resolveExpressionGaze,
+  type GazePose,
+  type GazeTargetKind,
+} from "./gaze.js";
+import {
+  VRM_DEFAULT_MOTION_SEED,
+  VrmLife,
+  clampNumber,
+  createSeededRandom,
+  type LifeAxisAngles,
+  type LifePose,
+} from "./life.js";
 import type {
+  VrmBehaviourSpec,
   VrmBlinkSpec,
   VrmExpressionSpec,
   VrmVisemeSpec,
@@ -72,6 +94,7 @@ import type {
   VrmExpressionManagerLike,
   VrmHumanoidLike,
   VrmLike,
+  VrmLookAtLike,
   VrmNodeLike,
 } from "./runtime.js";
 
@@ -103,10 +126,15 @@ export interface VrmIdleMotionEntry {
 
 /** Options for `VrmMotionRig` (the adapter forwards `VrmAdapterOptions.motion`). */
 export interface VrmMotionOptions {
-  /** Idle layer enabled (default `true`); `false` writes the rest pose only. */
-  idle?: boolean;
-  /** Random source for blink scheduling (default `Math.random`). */
+  /**
+   * Idle layer (0.15.0): `"life"` (default, the life layer), `"sine"` (the
+   * exact 0.14.0 sines), `false`/`"none"` (rest pose only) or `true` (life).
+   */
+  idle?: boolean | "life" | "sine" | "none";
+  /** Random source for blink scheduling and the life/gaze seed (default `Math.random`). */
   random?: () => number;
+  /** Explicit seed for the life and gaze layers (0.15.0); wins over `random`. */
+  seed?: number;
   /** Expression key -> variant-native expression name from the loaded manifest. */
   expressionMap?: Record<string, string>;
   /** Canonical viseme -> variant-native expression name from the loaded manifest. */
@@ -117,6 +145,8 @@ export interface VrmMotionOptions {
   visemes?: ReadonlyMap<string, VrmVisemeSpec> | Record<string, VrmVisemeSpec>;
   /** Parsed manifest blink block (0.11.0). */
   blink?: VrmBlinkSpec | null;
+  /** Parsed `behaviour` block of the look's `manifest_json` (0.15.0). */
+  behaviour?: VrmBehaviourSpec | null;
   /** Model root whose meshes carry the raw morph targets (`morphTargetDictionary`). */
   root?: VrmNodeLike | null;
 }
@@ -132,6 +162,39 @@ function grammarMap<T>(
   return new Map();
 }
 
+/** Status of the head→camera direction read for the look-at (0.15.0 fix). */
+export type VrmGazeCameraState = "applied" | "unavailable" | "error";
+
+/** Applied gaze report (0.15.0): kind, applied eye yaw/pitch and head share. */
+export interface VrmGazeDiagnostics {
+  kind: GazeTargetKind;
+  /** Applied eye gaze relative to the head in degrees (yaw positive her right, pitch positive up). */
+  yaw: number;
+  pitch: number;
+  headShare: number;
+  /**
+   * Camera-direction read status (0.15.0 fix): `applied` when the camera
+   * direction was computed, `unavailable` when there is no camera/viewer or
+   * no transform data, `error` when the viewport accessor or a world transform
+   * read threw (the failure detail is in `cameraError`).
+   */
+  camera: VrmGazeCameraState;
+  /** What failed when `camera === "error"`, else `null`. */
+  cameraError: string | null;
+}
+
+/** Life-layer report (0.15.0): the idle mode. */
+export interface VrmLifeDiagnostics {
+  idle: "life" | "sine" | "none";
+}
+
+/** The rig's view of the conversation states (0.15.0). */
+export interface VrmStateDiagnostics {
+  listening: boolean;
+  thinking: boolean;
+  speaking: boolean;
+}
+
 /** Motion diagnostics reported by `VrmAdapter.getDiagnostics().motion`. */
 export interface VrmMotionDiagnostics {
   /** At least one rest-pose bone was bound and is being posed. */
@@ -142,10 +205,73 @@ export interface VrmMotionDiagnostics {
   blink: boolean;
   /** Applied pose probe in degrees (0.14.0; all 0 when unset). */
   poseProbe: PoseProbeAngles;
+  /** Applied gaze (0.15.0). */
+  gaze: VrmGazeDiagnostics;
+  /** Life layer idle mode (0.15.0). */
+  life: VrmLifeDiagnostics;
+  /** Listening / thinking / speaking as the rig sees them (0.15.0). */
+  state: VrmStateDiagnostics;
 }
 
 /** Pose-probe smoothing time constant in ms (0.14.0). */
 export const POSE_PROBE_TIME_CONSTANT_MS = 120;
+
+/** Head-pose easing time constant on a key/intensity change, in ms (0.15.0). */
+export const HEAD_POSE_EASE_MS = 250;
+/** Emotion buffer: a new key must hold this long before the head takes it between turns. */
+export const HEAD_EMOTION_BUFFER_MS = 500;
+/** Emotion buffer: the head's pose eases over this time constant between turns. */
+export const HEAD_EMOTION_EASE_MS = 600;
+/** Share split of the head pose and gaze share: two fifths neck, three fifths head. */
+export const HEAD_SHARE_NECK_PART = 0.4;
+export const HEAD_SHARE_HEAD_PART = 0.6;
+/** The head share of the gaze (0.3 by default; the block may change it). */
+export const GAZE_HEAD_SHARE_DEFAULT = 0.3;
+/** Time constant for the head following the gaze's share, in ms (eyes lead). */
+export const GAZE_HEAD_SHARE_EASE_MS = 150;
+/**
+ * Below this many degrees the gaze share follows exactly: the head ignores the
+ * eyes' fixation jitter and microsaccades instead of chasing them.
+ */
+export const GAZE_HEAD_SHARE_SNAP_DEGREES = 0.3;
+/** Thinking head tilt in degrees (gaze layer's sharing across the head). */
+export const THINKING_HEAD_TILT_DEGREES = 2.5;
+/** Fixed fallback eye limits for a model without look-at, in degrees. */
+export const EYE_FALLBACK_LIMITS = { yaw: 30, pitch: 15 } as const;
+/** Speech blink defaults (0.15.0): 1.4 to 3.2 s, double in a fifth, thinking ×1.5. */
+export const BLINK_SPEAKING_INTERVAL_MS: readonly [number, number] = [1400, 3200];
+export const BLINK_SPEAKING_DOUBLE_PROBABILITY = 0.2;
+export const BLINK_THINKING_SLOW_FACTOR = 1.5;
+
+/** One head pose entry in degrees: pitch positive up, yaw positive her right, roll positive right. */
+export interface VrmExpressionHeadPose {
+  pitch: number;
+  yaw: number;
+  roll: number;
+}
+
+/**
+ * The built-in head pose per expression, scaled by the engine intensity
+ * (point 2 of the 7-4e document): the descriptor's `expressions[key].head`
+ * wins when set.
+ */
+export const VRM_EXPRESSION_HEAD_POSE: Readonly<Record<string, VrmExpressionHeadPose>> = {
+  neutral: { pitch: 0, yaw: 0, roll: 0 },
+  joy: { pitch: 3, yaw: 0, roll: 3 },
+  trust: { pitch: 0, yaw: 0, roll: 4 },
+  fear: { pitch: 4, yaw: 0, roll: 0 },
+  surprise: { pitch: 5, yaw: 0, roll: 0 },
+  sadness: { pitch: -6, yaw: 0, roll: 0 },
+  disgust: { pitch: -3, yaw: 8, roll: 0 },
+  anger: { pitch: -4, yaw: 0, roll: 0 },
+  anticipation: { pitch: 0, yaw: 5, roll: -3 },
+  // VRM preset spellings map to the same table.
+  happy: { pitch: 3, yaw: 0, roll: 3 },
+  relaxed: { pitch: 0, yaw: 0, roll: 4 },
+  surprised: { pitch: 5, yaw: 0, roll: 0 },
+  sad: { pitch: -6, yaw: 0, roll: 0 },
+  angry: { pitch: -4, yaw: 0, roll: 0 },
+};
 
 function zeroPoseProbe(): PoseProbeAngles {
   return { headYaw: 0, headPitch: 0, headRoll: 0, hipsYaw: 0 };
@@ -278,6 +404,268 @@ function axisAngleQuaternion(axis: VrmRotationAxis, radians: number): Quaternion
   };
 }
 
+/** Internal axis convention: yaw positive right (-Y), pitch positive up (-X), roll about +Z. */
+function axisAnglesQuaternion(angles: LifeAxisAngles): QuaternionLike {
+  const yaw = axisAngleQuaternion("y", -angles.yaw * DEG_TO_RAD);
+  const pitch = axisAngleQuaternion("x", -angles.pitch * DEG_TO_RAD);
+  const roll = axisAngleQuaternion("z", angles.roll * DEG_TO_RAD);
+  return multiplyQuaternion(multiplyQuaternion(yaw, pitch), roll);
+}
+
+function hasAxisAngles(angles: LifeAxisAngles, epsilon = 1e-9): boolean {
+  return (
+    Math.abs(angles.yaw) > epsilon ||
+    Math.abs(angles.pitch) > epsilon ||
+    Math.abs(angles.roll) > epsilon
+  );
+}
+
+function scaleAxisAngles(angles: LifeAxisAngles, factor: number): LifeAxisAngles {
+  return {
+    yaw: angles.yaw * factor,
+    pitch: angles.pitch * factor,
+    roll: angles.roll * factor,
+  };
+}
+
+function conjugateQuaternion(q: QuaternionLike): QuaternionLike {
+  return { x: -q.x, y: -q.y, z: -q.z, w: q.w };
+}
+
+function rotateByQuaternion(
+  q: QuaternionLike,
+  v: { x: number; y: number; z: number },
+): { x: number; y: number; z: number } {
+  const tx = 2 * (q.y * v.z - q.z * v.y);
+  const ty = 2 * (q.z * v.x - q.x * v.z);
+  const tz = 2 * (q.x * v.y - q.y * v.x);
+  return {
+    x: v.x + q.w * tx + (q.y * tz - q.z * ty),
+    y: v.y + q.w * ty + (q.z * tx - q.x * tz),
+    z: v.z + q.w * tz + (q.x * ty - q.y * tx),
+  };
+}
+
+function normalizeQuaternion(q: QuaternionLike): QuaternionLike {
+  const length = Math.hypot(q.x, q.y, q.z, q.w);
+  if (!(length > 1e-9)) return { x: 0, y: 0, z: 0, w: 1 };
+  return { x: q.x / length, y: q.y / length, z: q.z / length, w: q.w / length };
+}
+
+interface WorldRead<T> {
+  value: T | null;
+  /** Set when a read threw or returned malformed data; null when absent. */
+  error: string | null;
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function finiteTriplet(x: unknown, y: unknown, z: unknown): boolean {
+  return (
+    typeof x === "number" &&
+    typeof y === "number" &&
+    typeof z === "number" &&
+    Number.isFinite(x) &&
+    Number.isFinite(y) &&
+    Number.isFinite(z)
+  );
+}
+
+function readMatrixElements(node: VrmBoneNodeLike): {
+  elements: ArrayLike<number> | null;
+  error: string | null;
+} {
+  try {
+    const elements = node.matrixWorld?.elements;
+    return { elements: elements && typeof elements.length === "number" ? elements : null, error: null };
+  } catch (cause) {
+    return { elements: null, error: `matrixWorld read failed: ${errorText(cause)}` };
+  }
+}
+
+/**
+ * Read a node's world position. Prefers the elements of `matrixWorld` (which
+ * real Three updates and exposes as a column-major array) so the read never
+ * passes a plain object into Three's `Vector3` APIs; a plain structural
+ * `getWorldPosition` fallback stays for fakes without a matrix.
+ */
+function readWorldPosition(node: VrmBoneNodeLike): WorldRead<[number, number, number]> {
+  const matrix = readMatrixElements(node);
+  if (matrix.error) return { value: null, error: matrix.error };
+  const elements = matrix.elements;
+  if (elements && elements.length >= 16) {
+    const x = elements[12];
+    const y = elements[13];
+    const z = elements[14];
+    if (!finiteTriplet(x, y, z)) {
+      return { value: null, error: "matrixWorld position is not finite" };
+    }
+    return { value: [x as number, y as number, z as number], error: null };
+  }
+  try {
+    if (typeof node.getWorldPosition === "function") {
+      const target = { x: 0, y: 0, z: 0 };
+      let result: unknown;
+      try {
+        result = node.getWorldPosition(target);
+      } catch (cause) {
+        return { value: null, error: `getWorldPosition failed: ${errorText(cause)}` };
+      }
+      const point = (result ?? target) as { x?: unknown; y?: unknown; z?: unknown };
+      if (!finiteTriplet(point.x, point.y, point.z)) {
+        return { value: null, error: "getWorldPosition returned no finite position" };
+      }
+      return {
+        value: [point.x as number, point.y as number, point.z as number],
+        error: null,
+      };
+    }
+    const position = node.position;
+    if (position && finiteTriplet(position.x, position.y, position.z)) {
+      return {
+        value: [position.x as number, position.y as number, position.z as number],
+        error: null,
+      };
+    }
+    return { value: null, error: null };
+  } catch (cause) {
+    return { value: null, error: `world position read failed: ${errorText(cause)}` };
+  }
+}
+
+/** Normalize one column of a column-major 3x3 matrix; null when zero. */
+function normalizedColumn(
+  elements: ArrayLike<number>,
+  offset: number,
+): [number, number, number] | null {
+  const x = elements[offset];
+  const y = elements[offset + 1];
+  const z = elements[offset + 2];
+  if (!finiteTriplet(x, y, z)) return null;
+  const fx = x as number;
+  const fy = y as number;
+  const fz = z as number;
+  const length = Math.hypot(fx, fy, fz);
+  if (!(length > 1e-9)) return null;
+  return [fx / length, fy / length, fz / length];
+}
+
+/**
+ * Read a node's world rotation as a unit quaternion. Prefers the normalized
+ * basis columns of `matrixWorld` (real Three's column-major array; scale is
+ * removed by normalizing), never passing a plain object into Three's
+ * `Quaternion` APIs; a structural `getWorldQuaternion` fallback stays for
+ * fakes without a matrix.
+ */
+function readWorldQuaternion(node: VrmBoneNodeLike): WorldRead<QuaternionLike> {
+  const matrix = readMatrixElements(node);
+  if (matrix.error) return { value: null, error: matrix.error };
+  const e = matrix.elements;
+  if (e && e.length >= 16) {
+    // Column-major: columns are the basis vectors X (0..2), Y (4..6), Z (8..10).
+    const c0 = normalizedColumn(e, 0);
+    const c1 = normalizedColumn(e, 4);
+    const c2 = normalizedColumn(e, 8);
+    if (!c0 || !c1 || !c2) {
+      return { value: null, error: "matrixWorld rotation is not finite or has a zero basis" };
+    }
+    const m00 = c0[0];
+    const m10 = c0[1];
+    const m20 = c0[2];
+    const m01 = c1[0];
+    const m11 = c1[1];
+    const m21 = c1[2];
+    const m02 = c2[0];
+    const m12 = c2[1];
+    const m22 = c2[2];
+    const trace = m00 + m11 + m22;
+    if (trace > 0) {
+      const s = Math.sqrt(trace + 1) * 2;
+      return {
+        value: normalizeQuaternion({
+          x: (m21 - m12) / s,
+          y: (m02 - m20) / s,
+          z: (m10 - m01) / s,
+          w: 0.25 * s,
+        }),
+        error: null,
+      };
+    }
+    if (m00 > m11 && m00 > m22) {
+      const s = Math.sqrt(1 + m00 - m11 - m22) * 2;
+      return {
+        value: normalizeQuaternion({
+          x: 0.25 * s,
+          y: (m01 + m10) / s,
+          z: (m02 + m20) / s,
+          w: (m21 - m12) / s,
+        }),
+        error: null,
+      };
+    }
+    if (m11 > m22) {
+      const s = Math.sqrt(1 + m11 - m00 - m22) * 2;
+      return {
+        value: normalizeQuaternion({
+          x: (m01 + m10) / s,
+          y: 0.25 * s,
+          z: (m12 + m21) / s,
+          w: (m02 - m20) / s,
+        }),
+        error: null,
+      };
+    }
+    const s = Math.sqrt(1 + m22 - m00 - m11) * 2;
+    return {
+      value: normalizeQuaternion({
+        x: (m02 + m20) / s,
+        y: (m12 + m21) / s,
+        z: 0.25 * s,
+        w: (m10 - m01) / s,
+      }),
+      error: null,
+    };
+  }
+  try {
+    if (typeof node.getWorldQuaternion === "function") {
+      const target = { x: 0, y: 0, z: 0, w: 1 };
+      let result: unknown;
+      try {
+        result = node.getWorldQuaternion(target);
+      } catch (cause) {
+        return { value: null, error: `getWorldQuaternion failed: ${errorText(cause)}` };
+      }
+      const q = (result ?? target) as {
+        x?: unknown;
+        y?: unknown;
+        z?: unknown;
+        w?: unknown;
+      };
+      if (
+        !finiteTriplet(q.x, q.y, q.z) ||
+        typeof q.w !== "number" ||
+        !Number.isFinite(q.w)
+      ) {
+        return { value: null, error: "getWorldQuaternion returned no finite rotation" };
+      }
+      return {
+        value: normalizeQuaternion({
+          x: q.x as number,
+          y: q.y as number,
+          z: q.z as number,
+          w: q.w,
+        }),
+        error: null,
+      };
+    }
+    return { value: null, error: null };
+  } catch (cause) {
+    return { value: null, error: `world rotation read failed: ${errorText(cause)}` };
+  }
+}
+
 function clamp01(value: number): number {
   if (!Number.isFinite(value)) return 0;
   if (value < 0) return 0;
@@ -362,6 +750,40 @@ export class VrmMotionRig {
   private poseProbeTarget: PoseProbeAngles = zeroPoseProbe();
   private poseProbeApplied: PoseProbeAngles = zeroPoseProbe();
 
+  // --- gaze, head pose and life layer (0.15.0) -----------------------------
+  private readonly idleMode: "life" | "sine" | "none";
+  private readonly behaviour: VrmBehaviourSpec | null;
+  private readonly gaze: VrmGaze;
+  private readonly life: VrmLife | null;
+  private readonly lookAt: VrmLookAtLike | null;
+  private readonly leftEyeNode: VrmBoneNodeLike | null;
+  private readonly rightEyeNode: VrmBoneNodeLike | null;
+  private readonly tracksByName: Map<string, MotionTrack>;
+  private readonly blinkBaseIntervalMs: [number, number];
+  private readonly blinkBaseDouble: number;
+
+  private viewerPosition: [number, number, number] | null = null;
+  private viewerError: string | null = null;
+  private listeningActive = false;
+  private thinkingActive = false;
+  private speakingUntilSeconds: number | null = null;
+  private pendingTurnStart = false;
+
+  private headKey = "neutral";
+  private headPendingKey: string | null = null;
+  private headPendingSince: number | null = null;
+  private headPoseCurrent: LifeAxisAngles = { yaw: 0, pitch: 0, roll: 0 };
+  private gazeShareYaw = 0;
+  private gazeSharePitch = 0;
+  private appliedGaze: VrmGazeDiagnostics = {
+    kind: "none",
+    yaw: 0,
+    pitch: 0,
+    headShare: GAZE_HEAD_SHARE_DEFAULT,
+    camera: "unavailable",
+    cameraError: null,
+  };
+
   constructor(vrm: VrmLike | null | undefined, options: VrmMotionOptions = {}) {
     const humanoid: VrmHumanoidLike | null = vrm?.humanoid ?? null;
     this.expressionManager = vrm?.expressionManager ?? null;
@@ -371,6 +793,29 @@ export class VrmMotionRig {
     this.visemes = grammarMap(options.visemes);
     this.blinkSpec = options.blink ?? null;
     this.face = options.root ? new VrmFaceChannel(options.root) : null;
+    this.behaviour = options.behaviour ?? null;
+    // The explicit rig option wins; else the behaviour block's `life.idle`;
+    // else the 0.15.0 default `life`.
+    const blockIdle = this.behaviour?.life.idle ?? null;
+    this.idleMode =
+      options.idle === false || options.idle === "none"
+        ? "none"
+        : options.idle === "sine"
+          ? "sine"
+          : options.idle === "life" || options.idle === true
+            ? "life"
+            : blockIdle === "sine"
+              ? "sine"
+              : "life";
+    this.lookAt = vrm?.lookAt ?? null;
+    if (this.lookAt) {
+      try {
+        this.lookAt.autoUpdate = false;
+        this.lookAt.target = null;
+      } catch {
+        // a read-only look-at stub: the rig still writes yaw/pitch
+      }
+    }
 
     // --- bones: bind the rest and idle tables once -------------------------
     const nodeCache = new Map<string, VrmBoneNodeLike | null>();
@@ -412,7 +857,7 @@ export class VrmMotionRig {
       track.rest = multiplyQuaternion(track.rest, q);
       restBound = true;
     }
-    if (options.idle !== false) {
+    if (this.idleMode === "sine") {
       for (const entry of VRM_IDLE_MOTION) {
         let track: MotionTrack | null = null;
         for (const bone of entry.bones) {
@@ -429,11 +874,19 @@ export class VrmMotionRig {
       }
     }
     // The pose probe targets the normalized head and hips even when the idle
-    // layer is off or the rest pose does not name them (0.14.0).
-    trackFor("head");
+    // layer is off or the rest pose does not name them (0.14.0). The gaze,
+    // head pose and life layers add the neck, head, chest and spine (0.15.0).
     trackFor("hips");
+    trackFor("spine");
+    trackFor("chest");
+    trackFor("upperChest");
+    trackFor("neck");
+    trackFor("head");
     this.tracks = Array.from(tracks.values());
+    this.tracksByName = tracks;
     this.hasRestPose = restBound;
+    this.leftEyeNode = getNode("leftEye");
+    this.rightEyeNode = getNode("rightEye");
 
     // --- emotion channel: the five emotion presets + manifest-mapped names --
     const emotionNames: string[] = [];
@@ -502,6 +955,10 @@ export class VrmMotionRig {
       : this.expressionManager !== null &&
         typeof this.expressionManager.setValue === "function" &&
         this.hasExpression("blink");
+    this.blinkBaseIntervalMs = this.blinkSpec?.interval
+      ? [this.blinkSpec.interval[0] * 1000, this.blinkSpec.interval[1] * 1000]
+      : [BLINK_INTERVAL_MIN_MS, BLINK_INTERVAL_MAX_MS];
+    this.blinkBaseDouble = BLINK_DOUBLE_PROBABILITY;
     if (this.hasBlink) {
       const schedulerOptions: BlinkSchedulerOptions = { random: options.random };
       if (this.blinkSpec?.interval) {
@@ -513,28 +970,96 @@ export class VrmMotionRig {
       if (typeof this.blinkSpec?.duration === "number") {
         schedulerOptions.durationMs = this.blinkSpec.duration;
       }
+      schedulerOptions.doubleProbability = this.blinkBaseDouble;
       this.blinkScheduler = new BlinkScheduler(schedulerOptions);
     } else {
       this.blinkScheduler = null;
     }
+
+    // --- gaze and life layer (0.15.0) ----------------------------------------
+    // The seed comes from motion.random at the rig's creation (after the blink
+    // scheduler's own first draw, so blink timing stays stable); when no random
+    // source is injected a fixed default seed keeps renders and tests reproducible.
+    const seed =
+      typeof options.seed === "number" && Number.isFinite(options.seed)
+        ? Math.floor(options.seed) >>> 0
+        : typeof options.random === "function"
+          ? Math.floor(options.random() * 0x100000000) >>> 0
+          : VRM_DEFAULT_MOTION_SEED;
+    const b = this.behaviour;
+    const gazeOptions = {
+      random: createSeededRandom(seed ^ 0x9e3779b9),
+      mode: b?.gaze.mode ?? "life",
+      headShare: b?.gaze.headShare ?? GAZE_DEFAULTS.headShare,
+      glanceEvery: b?.gaze.glanceEvery ?? null,
+      glanceHold: b?.gaze.glanceHold ?? null,
+      saccadeEvery: b?.gaze.saccadeEvery ?? null,
+      saccadeDegrees: b?.gaze.saccadeDegrees ?? null,
+      states: {
+        thinking: {
+          gaze: b?.states.thinking.gaze ?? null,
+          glance: b?.states.thinking.glance ?? null,
+        },
+        listening: {
+          gaze: b?.states.listening.gaze ?? null,
+          glance: b?.states.listening.glance ?? null,
+        },
+        speaking: {
+          gaze: b?.states.speaking.gaze ?? null,
+          glance: b?.states.speaking.glance ?? null,
+        },
+      },
+    };
+    this.gaze = new VrmGaze(gazeOptions);
+    this.life =
+      this.idleMode === "life"
+        ? new VrmLife({ random: createSeededRandom(seed ^ 0x51ed270b), spec: b?.life ?? null })
+        : null;
+    this.appliedGaze = {
+      kind: "none",
+      yaw: 0,
+      pitch: 0,
+      headShare: this.gaze.getHeadShare(),
+      camera: "unavailable",
+      cameraError: null,
+    };
 
     // A composed `neutral` expression is the model's starting face.
     if (this.expressions.has("neutral")) this.setExpression("neutral", 0, 1);
   }
 
   /**
-   * Advance the rig by `dtMs`: write the rest + idle pose to the normalized
-   * bones, smooth and apply the expression weights (scaled by mouth weight),
-   * and advance/write the blink weight. Never writes a viseme preset.
+   * Advance the rig by `dtMs` (0.15.0 composition order): rest pose, idle
+   * (sine or life), the expression's head pose, the gaze's share, the nod and
+   * the breath, the probe; then the eyes through the look-at; then the face,
+   * blink and expression weights. Never writes a viseme preset and never
+   * resets the springs.
    */
-  update(dtMs: number, options: { speaking?: boolean } = {}): void {
+  update(
+    dtMs: number,
+    options: {
+      speaking?: boolean;
+      listening?: boolean;
+      thinking?: boolean;
+      /** Absolute rig-clock seconds the speaking window ends, when known. */
+      speakingUntil?: number | null;
+    } = {},
+  ): void {
     if (typeof options.speaking === "boolean") {
-      this.speakingActive = options.speaking;
-      this.face?.setSpeakingActive(this.speakingActive);
+      this.applySpeakingState(options.speaking);
     }
+    if (typeof options.listening === "boolean") this.listeningActive = options.listening;
+    if (typeof options.thinking === "boolean") this.thinkingActive = options.thinking;
+    this.speakingUntilSeconds =
+      typeof options.speakingUntil === "number" && Number.isFinite(options.speakingUntil)
+        ? options.speakingUntil
+        : null;
+    const turnStart = this.pendingTurnStart;
+    this.pendingTurnStart = false;
     const dt = typeof dtMs === "number" && Number.isFinite(dtMs) ? Math.max(0, dtMs) : 0;
     this.lastDtMs = dt;
     this.elapsedSeconds += dt / 1000;
+    const now = this.elapsedSeconds;
 
     // Pose probe smoothing (0.14.0): exponential approach with a 120 ms time
     // constant, frame-rate independent on the rig's real delta.
@@ -545,33 +1070,189 @@ export class VrmMotionRig {
       this.poseProbeApplied[key] = Math.abs(next - target) < 1e-4 ? target : next;
     }
 
-    // Pose: rest × idle (idle applied after rest) × probe, per bone.
-    const t = this.elapsedSeconds;
-    for (const track of this.tracks) {
-      const rest = track.rest;
-      let qx = rest.x;
-      let qy = rest.y;
-      let qz = rest.z;
-      let qw = rest.w;
-      for (const idle of track.idles) {
-        const angle =
-          idle.amplitudeRad * idle.sign * Math.sin(TWO_PI * idle.frequencyHz * t);
-        const half = angle / 2;
-        const s = Math.sin(half);
-        const bx = idle.axis === "x" ? s : 0;
-        const by = idle.axis === "y" ? s : 0;
-        const bz = idle.axis === "z" ? s : 0;
-        const bw = Math.cos(half);
-        const nx = qw * bx + qx * bw + qy * bz - qz * by;
-        const ny = qw * by - qx * bz + qy * bw + qz * bx;
-        const nz = qw * bz + qx * by - qy * bx + qz * bw;
-        const nw = qw * bw - qx * bx - qy * by - qz * bz;
-        qx = nx;
-        qy = ny;
-        qz = nz;
-        qw = nw;
+    // --- expression head pose: buffer between turns, ease ----------------
+    const desiredKey = this.expressionKey;
+    if (turnStart || this.speakingActive) {
+      this.headKey = desiredKey;
+      this.headPendingKey = null;
+      this.headPendingSince = null;
+    } else if (desiredKey !== this.headKey) {
+      if (this.headPendingKey !== desiredKey || this.headPendingSince === null) {
+        this.headPendingKey = desiredKey;
+        this.headPendingSince = now;
+      } else if (now - this.headPendingSince >= HEAD_EMOTION_BUFFER_MS / 1000) {
+        this.headKey = desiredKey;
+        this.headPendingKey = null;
+        this.headPendingSince = null;
       }
-      let pose: QuaternionLike = { x: qx, y: qy, z: qz, w: qw };
+    } else {
+      this.headPendingKey = null;
+      this.headPendingSince = null;
+    }
+    const headTarget = this.resolveHeadPose(this.headKey, this.expressionIntensity);
+    const headEaseMs =
+      turnStart || this.speakingActive ? HEAD_POSE_EASE_MS : HEAD_EMOTION_EASE_MS;
+    const headDecay = Math.exp(-(dt / 1000) / (headEaseMs / 1000));
+    for (const axis of ["yaw", "pitch", "roll"] as const) {
+      const target = headTarget[axis];
+      const next = target + (this.headPoseCurrent[axis] - target) * headDecay;
+      this.headPoseCurrent[axis] = Math.abs(next - target) < 1e-4 ? target : next;
+    }
+
+    // --- life layer (continuous idle, nod and breath events) -------------
+    let lifePose: LifePose | null = null;
+    if (this.life) {
+      lifePose = this.life.update(dt, {
+        speaking: this.speakingActive,
+        listening: this.listeningActive,
+        thinking: this.thinkingActive,
+      });
+    }
+
+    // --- gaze layer ------------------------------------------------------
+    const expressionSpec = this.expressions.get(this.expressionKey) ?? null;
+    const expressionGaze = resolveExpressionGaze(this.expressionKey, expressionSpec?.gaze);
+    const gazePose = this.gaze.update({
+      now,
+      dtMs: dt,
+      expressionKey: this.expressionKey,
+      intensity: this.expressionIntensity,
+      speaking: this.speakingActive,
+      speakingUntil: this.speakingUntilSeconds,
+      listening: this.listeningActive,
+      thinking: this.thinkingActive,
+      eyesClosed: this.face !== null && this.face.hasClosedEyes(),
+      expressionGaze,
+    });
+
+    // --- blink modulation by state (0.15.0) ------------------------------
+    this.updateBlinkModulation();
+
+    // --- bones: rest × idle × expression head × gaze share × nod/breath × probe
+    const poseByTrack = new Map<MotionTrack, QuaternionLike>();
+    const t = now;
+    for (const track of this.tracks) {
+      let pose: QuaternionLike;
+      if (this.idleMode === "sine") {
+        // Exact 0.14.0 sine idle: same arithmetic and order as before.
+        const rest = track.rest;
+        let qx = rest.x;
+        let qy = rest.y;
+        let qz = rest.z;
+        let qw = rest.w;
+        for (const idle of track.idles) {
+          const angle =
+            idle.amplitudeRad * idle.sign * Math.sin(TWO_PI * idle.frequencyHz * t);
+          const half = angle / 2;
+          const s = Math.sin(half);
+          const bx = idle.axis === "x" ? s : 0;
+          const by = idle.axis === "y" ? s : 0;
+          const bz = idle.axis === "z" ? s : 0;
+          const bw = Math.cos(half);
+          const nx = qw * bx + qx * bw + qy * bz - qz * by;
+          const ny = qw * by - qx * bz + qy * bw + qz * bx;
+          const nz = qw * bz + qx * by - qy * bx + qz * bw;
+          const nw = qw * bw - qx * bx - qy * by - qz * bz;
+          qx = nx;
+          qy = ny;
+          qz = nz;
+          qw = nw;
+        }
+        pose = { x: qx, y: qy, z: qz, w: qw };
+      } else {
+        pose = { ...track.rest };
+      }
+      poseByTrack.set(track, pose);
+    }
+    const appendToBone = (bone: string, angles: LifeAxisAngles): void => {
+      if (!hasAxisAngles(angles)) return;
+      const track = this.tracksByName.get(bone);
+      if (!track) return;
+      const current = poseByTrack.get(track)!;
+      poseByTrack.set(track, multiplyQuaternion(current, axisAnglesQuaternion(angles)));
+    };
+    const appendToChannel = (channel: string, angles: LifeAxisAngles): void => {
+      if (!hasAxisAngles(angles)) return;
+      if (channel === "upperChest") {
+        for (const candidate of ["upperChest", "chest", "spine"]) {
+          if (this.tracksByName.has(candidate)) {
+            appendToBone(candidate, angles);
+            return;
+          }
+        }
+        return;
+      }
+      appendToBone(channel, angles);
+    };
+
+    if (lifePose) {
+      const channels = [
+        "upperChest",
+        "spine",
+        "hips",
+        "neck",
+        "head",
+        "leftShoulder",
+        "rightShoulder",
+        "leftUpperArm",
+        "rightUpperArm",
+        "leftLowerArm",
+        "rightLowerArm",
+      ];
+      for (const channel of channels) {
+        const angles = lifePose.continuous[channel];
+        if (angles) appendToChannel(channel, angles);
+      }
+    }
+
+    // Expression's head pose, split two fifths on the neck, three fifths on the head.
+    appendToBone("neck", scaleAxisAngles(this.headPoseCurrent, HEAD_SHARE_NECK_PART));
+    appendToBone("head", scaleAxisAngles(this.headPoseCurrent, HEAD_SHARE_HEAD_PART));
+
+    // The gaze's share of the target pose (a glance, thinking, the
+    // expression's word or the user), never the saccades, microsaccades or
+    // fixation jitter, eased over 150 ms so the eyes lead the head, with the
+    // same neck/head split; thinking tilts a little.
+    const gazeShare = gazePose.weight * this.gaze.getHeadShare();
+    const targetShareYaw = gazePose.targetYaw * gazeShare;
+    const targetSharePitch = gazePose.targetPitch * gazeShare;
+    const shareDecay = Math.exp(
+      -(dt / 1000) / (GAZE_HEAD_SHARE_EASE_MS / 1000),
+    );
+    const nextShare = (current: number, target: number): number => {
+      if (
+        Math.abs(current) < GAZE_HEAD_SHARE_SNAP_DEGREES &&
+        Math.abs(target) < GAZE_HEAD_SHARE_SNAP_DEGREES
+      ) {
+        return target;
+      }
+      const next = target + (current - target) * shareDecay;
+      return Math.abs(next - target) < 1e-4 ? target : next;
+    };
+    this.gazeShareYaw = nextShare(this.gazeShareYaw, targetShareYaw);
+    this.gazeSharePitch = nextShare(this.gazeSharePitch, targetSharePitch);
+    appendToBone("neck", {
+      yaw: this.gazeShareYaw * HEAD_SHARE_NECK_PART,
+      pitch: this.gazeSharePitch * HEAD_SHARE_NECK_PART,
+      roll: 0,
+    });
+    appendToBone("head", {
+      yaw: this.gazeShareYaw * HEAD_SHARE_HEAD_PART,
+      pitch: this.gazeSharePitch * HEAD_SHARE_HEAD_PART,
+      roll: THINKING_HEAD_TILT_DEGREES * this.gaze.getThinkingTilt() * gazePose.weight,
+    });
+
+    // Event layers: the nod and the breath before speaking.
+    if (lifePose) {
+      const nod = lifePose.events.head;
+      if (nod) appendToBone("head", nod);
+      const breath = lifePose.events.upperChest;
+      if (breath) appendToChannel("upperChest", breath);
+    }
+
+    // Pose probe, then write every bone.
+    for (const track of this.tracks) {
+      let pose = poseByTrack.get(track)!;
       if (track.probeBone === "head") {
         // Yaw about Y, pitch about X, roll about Z (the idle axes).
         pose = multiplyQuaternion(
@@ -594,6 +1275,9 @@ export class VrmMotionRig {
       }
       track.node.quaternion?.set?.(pose.x, pose.y, pose.z, pose.w);
     }
+
+    // Eyes after the bones, through the model's look-at or the eye bones.
+    this.applyEyes(gazePose);
 
     // Emotion weights approach their targets within the crossfade budget.
     const budget = this.expressionCrossfadeMs;
@@ -620,6 +1304,217 @@ export class VrmMotionRig {
     // the scheduler resumes at the moment the eyes open again.
     this.syncBlinkEnabled();
     this.applyExpressionAndBlink();
+  }
+
+  /**
+   * Set the viewer (camera) world position for the gaze's look-at (0.15.0).
+   * Pass `error` when the host's camera accessor threw, so the failure is
+   * reported in `diagnostics.motion.gaze.camera` instead of silently ignored.
+   */
+  setViewerPosition(
+    position: readonly [number, number, number] | null,
+    error?: string | null,
+  ): void {
+    this.viewerError =
+      typeof error === "string" && error.trim() !== "" ? error : null;
+    if (
+      position &&
+      position.length >= 3 &&
+      Number.isFinite(position[0]) &&
+      Number.isFinite(position[1]) &&
+      Number.isFinite(position[2])
+    ) {
+      this.viewerPosition = [position[0], position[1], position[2]];
+    } else {
+      this.viewerPosition = null;
+    }
+  }
+
+  /** The life layer's idle mode (0.15.0). */
+  getLifeReport(): VrmLifeDiagnostics {
+    return { idle: this.idleMode };
+  }
+
+  /** The applied gaze report (0.15.0). */
+  getGazeReport(): VrmGazeDiagnostics {
+    return { ...this.appliedGaze };
+  }
+
+  /** The rig's view of the conversation states (0.15.0). */
+  getStateReport(): VrmStateDiagnostics {
+    return {
+      listening: this.listeningActive,
+      thinking: this.thinkingActive,
+      speaking: this.speakingActive,
+    };
+  }
+
+  private resolveHeadPose(key: string, intensity: number): LifeAxisAngles {
+    const spec = this.expressions.get(key) ?? null;
+    const level = clamp01(intensity);
+    if (spec?.head) {
+      return {
+        pitch: (typeof spec.head.pitch === "number" ? spec.head.pitch : 0) * level,
+        yaw: (typeof spec.head.yaw === "number" ? spec.head.yaw : 0) * level,
+        roll: (typeof spec.head.roll === "number" ? spec.head.roll : 0) * level,
+      };
+    }
+    const entry = VRM_EXPRESSION_HEAD_POSE[key];
+    if (!entry) return { yaw: 0, pitch: 0, roll: 0 };
+    return {
+      pitch: entry.pitch * level,
+      yaw: entry.yaw * level,
+      roll: entry.roll * level,
+    };
+  }
+
+  private updateBlinkModulation(): void {
+    const scheduler = this.blinkScheduler;
+    if (!scheduler) return;
+    const b = this.behaviour;
+    const stateName = this.speakingActive
+      ? "speaking"
+      : this.thinkingActive
+        ? "thinking"
+        : this.listeningActive
+          ? "listening"
+          : "idle";
+    let minMs = this.blinkBaseIntervalMs[0];
+    let maxMs = this.blinkBaseIntervalMs[1];
+    let doubleProbability = this.blinkBaseDouble;
+    if (stateName === "speaking") {
+      const blockEvery = b?.life.blink?.speakingEvery ?? null;
+      const factor = b?.states.speaking.blink ?? 1;
+      minMs = (blockEvery ? blockEvery[0] * 1000 : BLINK_SPEAKING_INTERVAL_MS[0]) * factor;
+      maxMs = (blockEvery ? blockEvery[1] * 1000 : BLINK_SPEAKING_INTERVAL_MS[1]) * factor;
+      doubleProbability = b?.life.blink?.double ?? BLINK_SPEAKING_DOUBLE_PROBABILITY;
+    } else if (stateName === "thinking") {
+      const factor = b?.states.thinking.blink ?? BLINK_THINKING_SLOW_FACTOR;
+      minMs *= factor;
+      maxMs *= factor;
+    } else if (stateName === "listening") {
+      const factor = b?.states.listening.blink ?? 1;
+      minMs *= factor;
+      maxMs *= factor;
+    }
+    scheduler.setSchedule(minMs, maxMs, doubleProbability);
+  }
+
+  private applyEyes(gazePose: GazePose): void {
+    let userYaw = 0;
+    let userPitch = 0;
+    let camera: VrmGazeCameraState = "unavailable";
+    let cameraError: string | null = null;
+    const cameraPosition = this.viewerPosition;
+    if (this.viewerError !== null) {
+      camera = "error";
+      cameraError = this.viewerError;
+    } else if (cameraPosition) {
+      const headNode = this.tracksByName.get("head")?.node ?? null;
+      if (!headNode) {
+        camera = "error";
+        cameraError = "head bone unavailable";
+      } else {
+        try {
+          headNode.updateWorldMatrix?.(true, false);
+        } catch (cause) {
+          camera = "error";
+          cameraError = `updateWorldMatrix failed: ${errorText(cause)}`;
+        }
+        if (camera !== "error") {
+          const headPosition = readWorldPosition(headNode);
+          const headQuat = readWorldQuaternion(headNode);
+          const readError = headPosition.error ?? headQuat.error;
+          if (readError !== null) {
+            camera = "error";
+            cameraError = readError;
+          } else if (!headPosition.value || !headQuat.value) {
+            camera = "error";
+            cameraError = "head world transform unavailable";
+          } else {
+            const position = headPosition.value;
+            const rotation = headQuat.value;
+            const dx = cameraPosition[0] - position[0];
+            const dy = cameraPosition[1] - position[1];
+            const dz = cameraPosition[2] - position[2];
+            const length = Math.hypot(dx, dy, dz);
+            if (length > 1e-6) {
+              const local = rotateByQuaternion(conjugateQuaternion(rotation), {
+                x: dx / length,
+                y: dy / length,
+                z: dz / length,
+              });
+              userYaw = Math.atan2(-local.x, local.z) / DEG_TO_RAD;
+              userPitch =
+                Math.atan2(local.y, Math.hypot(local.x, local.z)) / DEG_TO_RAD;
+              camera = "applied";
+            } else {
+              camera = "error";
+              cameraError = "camera at head position";
+            }
+          }
+        }
+      }
+    }
+
+    let totalYaw = 0;
+    let totalPitch = 0;
+    if (gazePose.weight > 0) {
+      totalYaw = (userYaw + gazePose.yaw) * gazePose.weight;
+      totalPitch = (userPitch + gazePose.pitch) * gazePose.weight;
+    }
+
+    let appliedYaw = totalYaw;
+    let appliedPitch = totalPitch;
+    if (this.lookAt) {
+      try {
+        if (this.lookAt.autoUpdate !== false) this.lookAt.autoUpdate = false;
+        if (this.lookAt.target !== null && this.lookAt.target !== undefined) {
+          this.lookAt.target = null;
+        }
+        this.lookAt.yaw = -totalYaw;
+        this.lookAt.pitch = -totalPitch;
+      } catch {
+        // a read-only look-at stub: leave the eyes untouched
+      }
+    } else {
+      const clampedYaw = clampNumber(totalYaw, -EYE_FALLBACK_LIMITS.yaw, EYE_FALLBACK_LIMITS.yaw);
+      const clampedPitch = clampNumber(
+        totalPitch,
+        -EYE_FALLBACK_LIMITS.pitch,
+        EYE_FALLBACK_LIMITS.pitch,
+      );
+      appliedYaw = clampedYaw;
+      appliedPitch = clampedPitch;
+      const eyeQuat = multiplyQuaternion(
+        axisAngleQuaternion("y", -clampedYaw * DEG_TO_RAD),
+        axisAngleQuaternion("x", -clampedPitch * DEG_TO_RAD),
+      );
+      for (const node of [this.leftEyeNode, this.rightEyeNode]) {
+        if (!node) continue;
+        try {
+          node.quaternion?.set?.(eyeQuat.x, eyeQuat.y, eyeQuat.z, eyeQuat.w);
+        } catch {
+          // a read-only eye node
+        }
+      }
+    }
+    this.appliedGaze = {
+      kind: gazePose.kind,
+      yaw: appliedYaw,
+      pitch: appliedPitch,
+      headShare: this.gaze.getHeadShare(),
+      camera,
+      cameraError,
+    };
+  }
+
+  private applySpeakingState(active: boolean): void {
+    const next = active === true;
+    if (next && !this.speakingActive) this.pendingTurnStart = true;
+    this.speakingActive = next;
+    this.face?.setSpeakingActive(this.speakingActive);
+    this.syncBlinkEnabled();
   }
 
   /**
@@ -653,11 +1548,9 @@ export class VrmMotionRig {
     this.syncBlinkEnabled();
   }
 
-  /** Speaking-window state for the closing-eyes rule (0.12.0). */
+  /** Speaking-window state for the closing-eyes rule (0.12.0) and the turn's head/gaze start (0.15.0). */
   setSpeakingActive(active: boolean): void {
-    this.speakingActive = active === true;
-    this.face?.setSpeakingActive(this.speakingActive);
-    this.syncBlinkEnabled();
+    this.applySpeakingState(active === true);
   }
 
   /** Alias for `setSpeakingActive`. */
@@ -836,6 +1729,7 @@ export class VrmMotionRig {
     const weight =
       targetIndex >= 0 || resolution.rawMorphs !== null ? amplitudeValue : 0;
     if (viseme !== null && viseme !== undefined && amplitudeValue > 0) {
+      if (!this.speakingActive) this.pendingTurnStart = true;
       this.speakingActive = true;
     }
     if (resolution.rawMorphs !== null) {
@@ -924,6 +1818,9 @@ export class VrmMotionRig {
       expression: this.activeExpressionPreset ?? "neutral",
       blink: this.hasBlink,
       poseProbe: { ...this.poseProbeApplied },
+      gaze: { ...this.appliedGaze },
+      life: this.getLifeReport(),
+      state: this.getStateReport(),
     };
   }
 

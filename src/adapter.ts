@@ -25,7 +25,7 @@ import type {
   SetPoseProbePayload,
   SetRenderPayload,
 } from "./events.js";
-import type { AvatarStageState } from "./reducer.js";
+import type { AvatarStageState, StageGazeState, StageLifeState } from "./reducer.js";
 import type { RenderStyle } from "./render.js";
 import type { StageHostEvent } from "./texture.js";
 import type { Viseme } from "./viseme.js";
@@ -242,6 +242,19 @@ export interface StageAdapter {
    * stage mirrors the reported value into `snapshot().builtInStyle`.
    */
   getBuiltInStyle?(): RenderStyle | null;
+
+  /**
+   * The applied gaze (0.15.0), for the stage's `snapshot().gaze`: the target
+   * kind, the applied yaw/pitch relative to the user in degrees and the head
+   * share. Adapters without gaze omit it.
+   */
+  getGaze?(): StageGazeState | null;
+
+  /**
+   * The life-layer report (0.15.0), for the stage's `snapshot().life`: the
+   * idle mode. Adapters without a life layer omit it or report `"none"`.
+   */
+  getLife?(): StageLifeState | null;
 
   /**
    * Apply the view transform (0.2.0): a named manifest view (`"face"`,

@@ -709,6 +709,51 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
   };
 
   /**
+   * Mirror the adapter's applied gaze into `snapshot().gaze` (0.15.0).
+   * Adapters without gaze (or before a model loads) report none.
+   */
+  const syncGaze = (): void => {
+    let reported: ReturnType<NonNullable<StageAdapter["getGaze"]>> | null = null;
+    try {
+      reported = adapter?.getGaze?.() ?? null;
+    } catch {
+      reported = null;
+    }
+    const next = reported ?? { kind: "none" as const, yaw: 0, pitch: 0, headShare: 0 };
+    const current = state.gaze;
+    if (
+      current.kind === next.kind &&
+      current.yaw === next.yaw &&
+      current.pitch === next.pitch &&
+      current.headShare === next.headShare
+    ) {
+      return;
+    }
+    state = {
+      ...state,
+      gaze: {
+        kind: next.kind,
+        yaw: next.yaw,
+        pitch: next.pitch,
+        headShare: next.headShare,
+      },
+    };
+  };
+
+  /** Mirror the adapter's life layer report into `snapshot().life` (0.15.0). */
+  const syncLife = (): void => {
+    let reported: ReturnType<NonNullable<StageAdapter["getLife"]>> | null = null;
+    try {
+      reported = adapter?.getLife?.() ?? null;
+    } catch {
+      reported = null;
+    }
+    const next = reported ?? { idle: "none" as const };
+    if (state.life.idle === next.idle) return;
+    state = { ...state, life: { idle: next.idle } };
+  };
+
+  /**
    * Remember a loaded appearance and re-resolve the view target against its
    * presets: a named target follows the new preset table; explicit geometry is
    * kept.
@@ -749,6 +794,8 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
     }
     syncBuiltInStyle();
     syncPoseProbe();
+    syncGaze();
+    syncLife();
   };
 
   /**
@@ -841,6 +888,8 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
       throw new StageError("mount_failed", "adapter failed to mount", { cause });
     }
     syncBuiltInStyle();
+    syncGaze();
+    syncLife();
   }
 
   /**
@@ -1024,6 +1073,8 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
       }
     }
     syncPoseProbe();
+    syncGaze();
+    syncLife();
   };
 
   const scheduleNext = (): void => {
@@ -1095,6 +1146,8 @@ export async function createStage(options: CreateStageOptions): Promise<Stage> {
       }
       syncBuiltInStyle();
       syncPoseProbe();
+      syncGaze();
+      syncLife();
     },
     setSpeaking: (viseme, amplitude) => {
       emit({
